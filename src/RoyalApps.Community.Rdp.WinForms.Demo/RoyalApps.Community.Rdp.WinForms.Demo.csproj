@@ -5,10 +5,13 @@
         <TargetFrameworks>net10.0-windows;net11.0-windows</TargetFrameworks>
         <Nullable>enable</Nullable>
         <UseWindowsForms>true</UseWindowsForms>
+        <ApplicationManifest>app.manifest</ApplicationManifest>
+        <MsRdpExIronRdpAx>true</MsRdpExIronRdpAx>
         <RootNamespace>RoyalApps.Community.Rdp.Demo</RootNamespace>
     </PropertyGroup>
 
     <ItemGroup>
+      <InternalsVisibleTo Include="RoyalApps.Community.Rdp.WinForms.Tests" />
       <ProjectReference Include="..\RoyalApps.Community.Rdp.WinForms\RoyalApps.Community.Rdp.WinForms.csproj" />
     </ItemGroup>
 

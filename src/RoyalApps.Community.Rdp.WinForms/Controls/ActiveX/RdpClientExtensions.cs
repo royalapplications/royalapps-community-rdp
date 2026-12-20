@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -16,6 +16,8 @@ namespace RoyalApps.Community.Rdp.WinForms.Controls.ActiveX;
 
 internal static class RdpClientExtensions
 {
+    internal static bool IsIronRdp(this IRdpClient? client) => client?.AxName == RdpClientFactory.IronRdpAxName;
+
     public static void ApplyRdpClientConfiguration(this RdpControl rdpControl, RdpConnectionContext connectionContext)
     {
         ArgumentNullException.ThrowIfNull(connectionContext);
@@ -28,6 +30,8 @@ internal static class RdpClientExtensions
 
         if (rdpClient is null)
             throw new InvalidOperationException("Cannot apply configuration because there is no IRdpClient instance.");
+
+        var useIronRdp = rdpClient.IsIronRdp();
 
         if (GatewayAuthenticationPolicy.UsesPluggableAuthentication(configuration.Gateway) &&
             rdpClient is not IGatewayPaaClient)
@@ -63,7 +67,8 @@ internal static class RdpClientExtensions
         if (!string.IsNullOrEmpty(password))
             rdpClient.Password = password;
 
-        rdpClient.NetworkLevelAuthentication = configuration.Credentials.NetworkLevelAuthentication;
+        // Resolve against this connection even if another profile shares its settings objects.
+        rdpClient.NetworkLevelAuthentication = configuration.Credentials.GetNetworkLevelAuthentication(configuration.Engine);
 
         if (configuration.Credentials.PasswordContainsSmartCardPin)
             rdpClient.PasswordContainsSmartCardPin = configuration.Credentials.PasswordContainsSmartCardPin;
@@ -74,8 +79,10 @@ internal static class RdpClientExtensions
             rdpClient.DesktopWidth = configuration.Display.DesktopWidth;
             rdpClient.DesktopHeight = configuration.Display.DesktopHeight;
         }
-        else
+        else if (!useIronRdp)
         {
+            // Only the Microsoft controls interpret zero as automatic sizing.
+            // Leave IronRDP's native default intact until the host has been laid out.
             rdpClient.DesktopWidth = 0;
             rdpClient.DesktopHeight = 0;
         }
@@ -97,7 +104,7 @@ internal static class RdpClientExtensions
 
         TraceConfigurationData(logger, configuration.Security);
         var effectiveSecuritySettings = connectionContext.EffectiveSecurity;
-        rdpClient.AuthenticationLevel = configuration.Security.AuthenticationLevel;
+        rdpClient.AuthenticationLevel = configuration.Security.GetAuthenticationLevel(configuration.Engine);
         rdpClient.ConnectToAdministerServer = configuration.Security.ConnectToAdministerServer;
         rdpClient.PublicMode = configuration.Security.PublicMode;
         if (effectiveSecuritySettings.AuthenticationServiceClass is not null)
@@ -123,8 +130,9 @@ internal static class RdpClientExtensions
         rdpClient.MaxReconnectAttempts = configuration.Connection.MaxReconnectAttempts;
         if (configuration.Connection.UseRedirectionServerName)
             rdpClient.UseRedirectionServerName = true;
-        if (configuration.Connection.DisableUdpTransport)
-            rdpClient.DisableUdpTransport = true;
+        // IronRDP disables UDP by default, so both values must be applied explicitly.
+        if (useIronRdp || configuration.Connection.DisableUdpTransport)
+            rdpClient.DisableUdpTransport = configuration.Connection.DisableUdpTransport;
         rdpClient.KeepAliveInterval = configuration.Connection.ConnectionKeepAliveInterval.GetValueOrDefault() * 1000; //Convert seconds to milliseconds, use 0 for disabled
         if (configuration.Connection.KeepAlive)
         {
@@ -152,7 +160,8 @@ internal static class RdpClientExtensions
         rdpClient.BandwidthDetection = configuration.Performance.BandwidthDetection ||
                                        configuration.Performance.NetworkConnectionType == NetworkConnectionType.Automatic;
 
-        rdpClient.EnableHardwareMode = configuration.Performance.EnableHardwareMode;
+        if (!useIronRdp)
+            rdpClient.EnableHardwareMode = configuration.Performance.EnableHardwareMode;
         rdpClient.ClientProtocolSpec = configuration.Performance.ClientProtocolSpec switch
         {
             ClientProtocolSpec.FullMode => ClientSpec.FullMode,
@@ -166,7 +175,16 @@ internal static class RdpClientExtensions
         rdpClient.AllowBackgroundInput = configuration.Input.AllowBackgroundInput || configuration.Connection.KeepAlive;
         rdpClient.DisableClickDetection = configuration.Input.DisableClickDetection;
         rdpClient.GrabFocusOnConnect = configuration.Input.GrabFocusOnConnect;
-        rdpClient.RelativeMouseMode = configuration.Input.RelativeMouseMode;
+        if (useIronRdp)
+        {
+            // IronRDP negotiates a user-controlled relative pointer mode through extended settings.
+            if (!rdpClient.TrySetProperty(RdpProperties.AllowRelativeMouseMode, configuration.Input.RelativeMouseMode, out var error))
+                throw new InvalidOperationException("IronRDP could not configure relative mouse input.", error);
+        }
+        else
+        {
+            rdpClient.RelativeMouseMode = configuration.Input.RelativeMouseMode;
+        }
         rdpClient.AcceleratorPassthrough = configuration.Input.AcceleratorPassthrough;
         rdpClient.EnableWindowsKey = configuration.Input.EnableWindowsKey;
         rdpClient.KeyboardHookMode = configuration.Input.KeyboardHookMode ? 1 : 0;
@@ -188,7 +206,8 @@ internal static class RdpClientExtensions
         rdpClient.RedirectSmartCards = configuration.Redirection.RedirectSmartCards;
         rdpClient.RedirectPorts = configuration.Redirection.RedirectPorts;
         rdpClient.RedirectDevices = configuration.Redirection.RedirectDevices;
-        rdpClient.RedirectPOSDevices = configuration.Redirection.RedirectPointOfServiceDevices;
+        if (!useIronRdp)
+            rdpClient.RedirectPOSDevices = configuration.Redirection.RedirectPointOfServiceDevices;
         rdpClient.RedirectDrives = configuration.Redirection.RedirectDrives;
         if (!string.IsNullOrWhiteSpace(configuration.Redirection.RedirectDriveLetters))
             rdpClient.RedirectDriveLetters = configuration.Redirection.RedirectDriveLetters;
@@ -216,7 +235,8 @@ internal static class RdpClientExtensions
             rdpClient.GatewayUsageMethod = configuration.Gateway.GatewayUsageMethod;
             rdpClient.GatewayProfileUsageMethod = GatewayAuthenticationPolicy.GetEffectiveProfileUsageMethod(configuration.Gateway);
             rdpClient.GatewayCredsSource = GatewayAuthenticationPolicy.GetEffectiveCredentialSource(configuration.Gateway);
-            rdpClient.GatewayUserSelectedCredsSource = configuration.Gateway.GatewayUserSelectedCredsSource;
+            if (!useIronRdp)
+                rdpClient.GatewayUserSelectedCredsSource = configuration.Gateway.GatewayUserSelectedCredsSource;
             rdpClient.GatewayCredSharing = configuration.Gateway.GatewayCredSharing;
             if (!string.IsNullOrWhiteSpace(configuration.Gateway.GatewayHostname))
                 rdpClient.GatewayHostname = configuration.Gateway.GatewayHostname;
@@ -269,13 +289,23 @@ internal static class RdpClientExtensions
         if (rdpClient.TrySetProperty(property, value, out var ex))
             return true;
 
-        if (IsUnsupportedWithoutMsRdpExHook(rdpClient.RdpExDll, property, ex))
+        // Never continue with a different authentication or routing policy if IronRDP
+        // rejects an explicitly requested setting.
+        if (rdpClient.IsIronRdp() && property is RdpProperties.DisableCredentialsDelegation or
+            RdpProperties.RedirectedAuthentication or RdpProperties.RestrictedLogon or
+            RdpProperties.PasswordContainsSmartcardPin or RdpProperties.KdcProxyUrl or
+            RdpProperties.UseRedirectionServerName or RdpProperties.DisableUdpTransport)
+        {
+            throw new InvalidOperationException($"IronRDP could not apply {property}.", ex);
+        }
+
+        if (!rdpClient.IsIronRdp() && IsUnsupportedWithoutMsRdpExHook(rdpClient.RdpExDll, property, ex))
         {
             rdpClient.LogPropertyNotSupported(property, value);
             return false;
         }
 
-        rdpClient.Logger.LogWarning(ex, "Failed to set RDP client property: {PropertyName} to {PropertyValue}", property, value);
+        rdpClient.Logger.LogWarning(ex, "Failed to set RDP client property: {PropertyName} to {PropertyValue}", property, GetLoggableValue(value));
         return false;
     }
     public static bool TryGetProperty<T>(this IRdpClient rdpClient, string propertyName, out T? value, out Exception? exception)
@@ -286,7 +316,7 @@ internal static class RdpClientExtensions
         {
             switch (propertyName)
             {
-                case RdpProperties.DisableUdpTransport:
+                case RdpProperties.DisableUdpTransport when !rdpClient.IsIronRdp():
                     value = (T)rdpClient.GetCoreProperties().get_Property(propertyName);
                     break;
                 case RdpProperties.UseRedirectionServerName:
@@ -309,7 +339,7 @@ internal static class RdpClientExtensions
         exception = null;
         object? objValue = value;
 
-        if (RequiresMsRdpExHook(propertyName) && string.IsNullOrWhiteSpace(rdpClient.RdpExDll))
+        if (RequiresMsRdpExHook(propertyName) && string.IsNullOrWhiteSpace(rdpClient.RdpExDll) && !rdpClient.IsIronRdp())
         {
             exception = new NotSupportedException($"The property '{propertyName}' requires the MsRdpEx hook.");
             return false;
@@ -319,7 +349,7 @@ internal static class RdpClientExtensions
         {
             switch (propertyName)
             {
-                case RdpProperties.DisableUdpTransport:
+                case RdpProperties.DisableUdpTransport when !rdpClient.IsIronRdp():
                     rdpClient.GetCoreProperties().set_Property(propertyName, ref objValue);
                     break;
                 case RdpProperties.UseRedirectionServerName:
@@ -339,8 +369,17 @@ internal static class RdpClientExtensions
     }
 
     public static void LogPropertyGetFailed(this IRdpClient rdpClient, Exception ex, string property) => rdpClient.Logger.LogWarning(ex, "Failed to get property value '{Property}'", property);
-    public static void LogPropertyNotSupported(this IRdpClient rdpClient, string property, object? value) => rdpClient.Logger.LogDebug("Cannot set property '{Property}' to '{Value}' because it is not supported", property, value ?? "n/a");
-    public static void LogPropertySetFailed(this IRdpClient rdpClient, Exception ex, string property, object? value) => rdpClient.Logger.LogWarning(ex, "Failed to set property '{Property}' to '{Value}'", property, value ?? "n/a");
+    public static void LogPropertyNotSupported(this IRdpClient rdpClient, string property, object? value) => rdpClient.Logger.LogDebug("Cannot set property '{Property}' to '{Value}' because it is not supported", property, GetLoggableValue(value));
+    public static void LogPropertySetFailed(this IRdpClient rdpClient, Exception ex, string property, object? value) => rdpClient.Logger.LogWarning(ex, "Failed to set property '{Property}' to '{Value}'", property, GetLoggableValue(value));
+
+    // The wrappers receive plaintext strings, including gateway passwords. Keep them out of structured log state too.
+    private static object GetLoggableValue(object? value) => value switch
+    {
+        null => "n/a",
+        bool or int or uint or Enum => value,
+        _ => "[redacted]"
+    };
+
     public static void LogMethodFailed(this IRdpClient rdpClient, Exception ex, string method) => rdpClient.Logger.LogDebug("Failed to call method '{Method}'", method);
     public static void LogMethodNotSupported(this IRdpClient rdpClient, string method) => rdpClient.Logger.LogDebug("The method '{Method}' is not supported", method);
 

@@ -1,10 +1,13 @@
 using System;
 using System.Drawing;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows.Forms;
+using MSTSCLib;
 using RoyalApps.Community.Rdp.WinForms;
 using RoyalApps.Community.Rdp.WinForms.Configuration;
+using RoyalApps.Community.Rdp.WinForms.Configuration.Connection;
 using RoyalApps.Community.Rdp.WinForms.Configuration.Display;
 
 namespace RoyalApps.Community.Rdp.Demo;
@@ -14,10 +17,20 @@ public partial class RdpForm : Form
     private readonly Form _settingsForm;
     private readonly PropertyGrid _propertyGrid;
     private readonly RdpControl _rdpControl;
+    private readonly Label _connectionError = new()
+    {
+        Dock = DockStyle.Fill,
+        TextAlign = ContentAlignment.MiddleCenter,
+        Padding = new Padding(24),
+        BackColor = SystemColors.Window,
+        ForeColor = SystemColors.WindowText,
+        UseMnemonic = false,
+        Visible = false
+    };
 
     private readonly ComboBox _sessionModeComboBox;
     private readonly ComboBox _clientVersionComboBox;
-    private readonly CheckBox _useMsRdcCheckBox;
+    private readonly ComboBox _engineComboBox;
     private readonly TextBox _serverTextBox;
     private readonly TextBox _domainTextBox;
     private readonly TextBox _usernameTextBox;
@@ -47,21 +60,11 @@ public partial class RdpForm : Form
     public RdpForm()
     {
         InitializeComponent();
+        if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("IRONRDP_ACTIVEX_HOST_TRACE")))
+            Text += $" (IronRDP trace, PID {Environment.ProcessId})";
         FormClosing += RdpForm_FormClosing;
 
-        _settingsForm = new Form
-        {
-            Size = new Size(800, 1000),
-            Text = "Advanced Settings",
-            FormBorderStyle = FormBorderStyle.SizableToolWindow,
-            StartPosition = FormStartPosition.CenterParent
-        };
-        _settingsForm.FormClosing += (_, args) =>
-        {
-            _settingsForm.Hide();
-            args.Cancel = true;
-        };
-
+        _settingsForm = CreateSettingsForm(this);
         _propertyGrid = new PropertyGrid
         {
             PropertySort = PropertySort.NoSort,
@@ -70,10 +73,7 @@ public partial class RdpForm : Form
         };
         _propertyGrid.PropertyValueChanged += (_, _) => SyncHarnessInputsFromConfiguration();
 
-        _rdpControl = new RdpControl
-        {
-            Dock = DockStyle.Fill
-        };
+        _rdpControl = CreateDemoControl();
 
         _sessionModeComboBox = CreateDropDownList();
         _sessionModeComboBox.Items.AddRange(
@@ -83,22 +83,20 @@ public partial class RdpForm : Form
         ]);
 
         _clientVersionComboBox = CreateDropDownList();
-        _clientVersionComboBox.Items.AddRange(
-        [
-            "Auto",
-            "12",
-            "11",
-            "10",
-            "9",
-            "8",
-            "7",
-            "2"
-        ]);
-
-        _useMsRdcCheckBox = new CheckBox
+        _engineComboBox = CreateDropDownList();
+        BindEngineSelection(_engineComboBox, _clientVersionComboBox, _rdpControl.RdpConfiguration);
+        _engineComboBox.SelectedIndexChanged += (_, _) =>
         {
-            AutoSize = true,
-            Text = "Use rdclientax.dll when available"
+            if (_settingsForm.Visible)
+                _propertyGrid.Refresh();
+        };
+        _sessionModeComboBox.SelectedIndexChanged += (_, _) =>
+        {
+            var embedded = GetSelectedSessionMode() == RdpSessionMode.Embedded;
+            _engineComboBox.Enabled = embedded;
+            _clientVersionComboBox.Enabled = embedded;
+            if (!embedded)
+                _engineComboBox.SelectedItem = RdpEngine.Mstsc;
         };
 
         _serverTextBox = CreateTextBox("rdp.example.test");
@@ -251,6 +249,7 @@ public partial class RdpForm : Form
             SplitterDistance = 1140
         };
         splitContainer.Panel1.Controls.Add(_rdpControl);
+        splitContainer.Panel1.Controls.Add(_connectionError);
         splitContainer.Panel2.Controls.Add(CreateHarnessPanel());
 
         MainMenuStrip = menuStrip;
@@ -329,12 +328,12 @@ public partial class RdpForm : Form
     {
         var table = CreateEditorTable();
         AddRow(table, "Session mode", _sessionModeComboBox);
+        AddRow(table, "RDP engine", _engineComboBox);
         AddRow(table, "Client version", _clientVersionComboBox);
         AddRow(table, "Server", _serverTextBox);
         AddRow(table, "Domain", _domainTextBox);
         AddRow(table, "Username", _usernameTextBox);
         AddRow(table, "Password", _passwordTextBox);
-        AddRow(table, string.Empty, _useMsRdcCheckBox);
 
         return CreateGroupBox("Connection", table);
     }
@@ -466,6 +465,7 @@ public partial class RdpForm : Form
         {
             RunOnUiThread(() =>
             {
+                _connectionError.Visible = false;
                 _changeMenu.Enabled = true;
                 UpdateResizeMenuChecks(_rdpControl.RdpConfiguration.Display.ResizeBehavior);
                 AppendLog(
@@ -478,8 +478,15 @@ public partial class RdpForm : Form
             RunOnUiThread(() =>
             {
                 _changeMenu.Enabled = false;
+                if (args.ShowError && !_rdpControl.WasSuccessfullyConnected && _rdpControl.RdpClient?.AxName == "ironrdp")
+                {
+                    _connectionError.Text = $"IronRDP connection failed\r\n\r\n{args.Description}\r\n\r\n" +
+                                            $"Disconnect code {args.DisconnectCode}, extended code {args.ExtendedDisconnectReasonCode?.ToString() ?? "unavailable"}";
+                    _connectionError.Visible = true;
+                    _connectionError.BringToFront();
+                }
                 AppendLog(
-                    $"Disconnected. Mode={args.SessionMode}, ProcessId={args.ExternalProcessId?.ToString() ?? "<none>"}, Code={args.DisconnectCode}, UserInitiated={args.UserInitiated}, Description={args.Description}");
+                    $"Disconnected. {args.Description} Code={args.DisconnectCode}, ExtendedCode={args.ExtendedDisconnectReasonCode?.ToString() ?? "<none>"}, UserInitiated={args.UserInitiated}, Mode={args.SessionMode}, ProcessId={args.ExternalProcessId?.ToString() ?? "<none>"}");
             });
         };
 
@@ -503,10 +510,34 @@ public partial class RdpForm : Form
             RunOnUiThread(() =>
             {
                 var rdpClient = _rdpControl.RdpClient;
+                // The session pane and event log show the specific failure.
+                if (_rdpControl.RdpConfiguration.Engine == RdpEngine.IronRdp &&
+                    rdpClient?.GetOcx() is IMsRdpExtendedSettings settings)
+                {
+                    try
+                    {
+                        object hostReportsFailures = true;
+                        settings.set_Property("IronRdpHostReportsFailures", ref hostReportsFailures);
+                    }
+                    catch (COMException)
+                    {
+                        AppendLog("IronRDP will also display its own error dialog.");
+                    }
+                }
+
                 AppendLog(
-                    $"Embedded client configured. Wrapper={rdpClient?.GetType().Name}, RemoteAppProgram={_rdpControl.RdpConfiguration.RemoteApp.Program ?? "<empty>"}");
+                    $"Embedded client configured. Engine={rdpClient?.AxName}, Wrapper={rdpClient?.GetType().Name}, Desktop={rdpClient?.DesktopWidth}x{rdpClient?.DesktopHeight}, RemoteAppProgram={_rdpControl.RdpConfiguration.RemoteApp.Program ?? "<empty>"}");
             });
         };
+    }
+
+    internal static RdpControl CreateDemoControl()
+    {
+        var control = new RdpControl { Dock = DockStyle.Fill };
+        // Let the client verify the certificate and ask about failures. Set this once
+        // so an explicit choice in Advanced Settings survives reconnects and engine changes.
+        control.RdpConfiguration.Security.AuthenticationLevel = AuthenticationLevel.PromptIfAuthenticationFails;
+        return control;
     }
 
     private void ConfigureDemoDefaults()
@@ -518,7 +549,10 @@ public partial class RdpForm : Form
         configuration.Credentials.Domain = savedState?.Domain;
         configuration.Credentials.Username = savedState?.Username ?? string.Empty;
         configuration.Credentials.NetworkLevelAuthentication = savedState?.NetworkLevelAuthentication ?? true;
-        configuration.UseMsRdc = savedState?.UseMsRdc ?? false;
+        if (savedState?.Engine is RdpEngine engine)
+            configuration.Engine = engine;
+        else
+            configuration.UseMsRdc = savedState?.UseMsRdc ?? false;
         configuration.ClientVersion = savedState?.ClientVersion ?? 0;
         configuration.Display.ResizeBehavior = ResizeBehavior.Scrollbars;
         configuration.Display.FullScreen = false;
@@ -592,7 +626,7 @@ public partial class RdpForm : Form
 
         configuration.SessionMode = GetSelectedSessionMode();
         configuration.ClientVersion = GetSelectedClientVersion();
-        configuration.UseMsRdc = _useMsRdcCheckBox.Checked;
+        configuration.Engine = _engineComboBox.SelectedItem is RdpEngine engine ? engine : RdpEngine.Mstsc;
 
         configuration.Server = NormalizeText(_serverTextBox.Text) ?? string.Empty;
         configuration.Credentials.Domain = NormalizeText(_domainTextBox.Text);
@@ -617,12 +651,12 @@ public partial class RdpForm : Form
 
         _propertyGrid.SelectedObject = configuration;
         _propertyGrid.Refresh();
-        SetCurrentProfile("Custom");
 
         if (writeLog)
         {
+            SetCurrentProfile("Custom");
             AppendLog(
-                $"Applied inputs. Mode={configuration.SessionMode}, ClientVersion={(configuration.ClientVersion == 0 ? "Auto" : configuration.ClientVersion)}, UseMsRdc={configuration.UseMsRdc}, RemoteAppEnabled={configuration.RemoteApp.Enabled}, Program={configuration.RemoteApp.Program ?? "<empty>"}");
+                $"Applied inputs. Mode={configuration.SessionMode}, Engine={configuration.Engine}, ClientVersion={(configuration.ClientVersion == 0 ? "Auto" : configuration.ClientVersion)}, RemoteAppEnabled={configuration.RemoteApp.Enabled}, Program={configuration.RemoteApp.Program ?? "<empty>"}");
         }
     }
 
@@ -631,8 +665,12 @@ public partial class RdpForm : Form
         var configuration = _rdpControl.RdpConfiguration;
 
         _sessionModeComboBox.SelectedItem = configuration.SessionMode;
+        if (configuration.SessionMode == RdpSessionMode.External)
+            configuration.Engine = RdpEngine.Mstsc;
+        _engineComboBox.SelectedItem = configuration.Engine;
+        if (configuration.Engine == RdpEngine.IronRdp && configuration.ClientVersion is not 0 and < 7)
+            configuration.ClientVersion = 0;
         SelectClientVersion(configuration.ClientVersion);
-        _useMsRdcCheckBox.Checked = configuration.UseMsRdc;
 
         _serverTextBox.Text = configuration.Server;
         _domainTextBox.Text = configuration.Credentials.Domain ?? string.Empty;
@@ -658,6 +696,7 @@ public partial class RdpForm : Form
         try
         {
             ApplyHarnessInputs();
+            _connectionError.Visible = false;
             AppendLog("Connecting...");
             _rdpControl.Connect();
         }
@@ -700,11 +739,33 @@ public partial class RdpForm : Form
         }
     }
 
+    internal static Form CreateSettingsForm(Form owner)
+    {
+        var settings = new Form
+        {
+            Owner = owner,
+            Size = new Size(800, 1000),
+            Text = "Advanced Settings",
+            FormBorderStyle = FormBorderStyle.SizableToolWindow,
+            StartPosition = FormStartPosition.CenterParent
+        };
+        settings.FormClosing += (_, args) =>
+        {
+            // Cancelling FormOwnerClosing also cancels the main window's close, even when hidden.
+            if (args.CloseReason != CloseReason.UserClosing)
+                return;
+
+            args.Cancel = true;
+            settings.Hide();
+        };
+        return settings;
+    }
+
     private void OpenSettings()
     {
-        _propertyGrid.SelectedObject = _rdpControl.RdpConfiguration;
-        _propertyGrid.Refresh();
-        _settingsForm.Show(this);
+        // The modeless grid writes back to the connection panel after every edit.
+        ApplyHarnessInputs(false);
+        _settingsForm.Show();
     }
 
     private void SetResizeBehavior(ResizeBehavior resizeBehavior)
@@ -758,7 +819,7 @@ public partial class RdpForm : Form
             $"Current profile: {_currentProfileName}\r\nEffective mode: {configuration.SessionMode}\r\nRemoteApp enabled: {configuration.RemoteApp.Enabled}\r\nRemoteApp program: {remoteAppProgram}";
 
         _statusLabel.Text =
-            $"Profile: {_currentProfileName} | Mode: {configuration.SessionMode} | Client: {clientVersion} | RemoteApp: {remoteAppProgram}";
+            $"Profile: {_currentProfileName} | Mode: {configuration.SessionMode} | Engine: {configuration.Engine} | Client: {clientVersion} | RemoteApp: {remoteAppProgram}";
     }
 
     private RdpSessionMode GetSelectedSessionMode()
@@ -766,6 +827,42 @@ public partial class RdpForm : Form
         return _sessionModeComboBox.SelectedItem is RdpSessionMode sessionMode
             ? sessionMode
             : RdpSessionMode.Embedded;
+    }
+
+    internal static void BindEngineSelection(ComboBox engines, ComboBox versions, RdpClientConfiguration configuration)
+    {
+        versions.Items.AddRange(["Auto", "12", "11", "10", "9", "8", "7", "2"]);
+        engines.FormattingEnabled = true;
+#pragma warning disable CS0618 // Keep the legacy engine selectable in the demo.
+        engines.Format += (_, args) => args.Value = args.ListItem switch
+        {
+            RdpEngine.Mstsc => "MSTSC (Windows)",
+            RdpEngine.MsRdc => "MSRDC (legacy)",
+            RdpEngine.IronRdp => "IronRDP (experimental)",
+            _ => args.Value
+        };
+        engines.Items.AddRange([RdpEngine.Mstsc, RdpEngine.IronRdp, RdpEngine.MsRdc]);
+#pragma warning restore CS0618
+        engines.SelectedIndexChanged += (_, _) =>
+        {
+            if (engines.SelectedItem is not RdpEngine engine)
+                return;
+
+            // Keep the grid's model current even when the user changes engines while it is open.
+            configuration.Engine = engine;
+            if (engine == RdpEngine.IronRdp)
+            {
+                if (versions.SelectedItem is "2")
+                    versions.SelectedItem = "Auto";
+                versions.Items.Remove("2");
+                if (configuration.ClientVersion is not 0 and < 7)
+                    configuration.ClientVersion = 0;
+            }
+            else if (!versions.Items.Contains("2"))
+            {
+                versions.Items.Add("2");
+            }
+        };
     }
 
     private int GetSelectedClientVersion()
@@ -893,14 +990,11 @@ public partial class RdpForm : Form
     {
         try
         {
-            var currentProfileName = _currentProfileName;
             ApplyHarnessInputs(false);
-            _currentProfileName = currentProfileName;
-            UpdateStatusSummary();
 
             var configuration = _rdpControl.RdpConfiguration;
             var state = new DemoHarnessState(
-                currentProfileName,
+                _currentProfileName,
                 configuration.SessionMode,
                 configuration.ClientVersion,
                 configuration.UseMsRdc,
@@ -914,7 +1008,8 @@ public partial class RdpForm : Form
                 configuration.RemoteApp.CommandLine,
                 configuration.RemoteApp.WorkingDirectory,
                 configuration.RemoteApp.File,
-                configuration.RemoteApp.DisableCapabilitiesCheck);
+                configuration.RemoteApp.DisableCapabilitiesCheck,
+                configuration.Engine);
 
             var directoryPath = Path.GetDirectoryName(GetHarnessStatePath());
             if (!string.IsNullOrWhiteSpace(directoryPath))
@@ -971,5 +1066,6 @@ public partial class RdpForm : Form
         string? RemoteAppCommandLine,
         string? RemoteAppWorkingDirectory,
         string? RemoteAppFile,
-        bool DisableCapabilitiesCheck);
+        bool DisableCapabilitiesCheck,
+        RdpEngine? Engine = null);
 }

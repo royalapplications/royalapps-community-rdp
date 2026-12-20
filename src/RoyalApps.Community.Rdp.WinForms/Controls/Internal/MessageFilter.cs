@@ -1,6 +1,7 @@
 using System;
 using System.Windows.Forms;
 using Windows.Win32;
+using RoyalApps.Community.Rdp.WinForms.Controls.ActiveX;
 using RoyalApps.Community.Rdp.WinForms.Controls.Clients;
 
 namespace RoyalApps.Community.Rdp.WinForms.Controls.Internal;
@@ -22,8 +23,11 @@ internal static class MessageFilter
              m.Msg != PInvoke.WM_MDIACTIVATE))
             return false;
 
+        // IronRDP's renderer receives input on the AxHost window itself. Coalesce
+        // the host notification without swallowing the renderer's button press.
+        var consumeMessage = !control.IsIronRdp();
         if (_isProcessingClickMessage)
-            return true;
+            return consumeMessage;
 
         // Avoid synchronous callbacks/focus changes in hook/WndProc paths, because
         // they can trigger re-entrant COM calls on the UI STA and freeze the app.
@@ -62,6 +66,6 @@ internal static class MessageFilter
                 control.Focus();
         }
 
-        return true;
+        return consumeMessage;
     }
 }

@@ -48,6 +48,32 @@ The package requires Devolutions.MsRdpEx's legacy COM interop because its public
 
 Generated and disabled MsRdpEx interop modes are not supported by this package.
 
+## Choose an embedded engine
+
+`RdpClientConfiguration.Engine` defaults to `RdpEngine.Mstsc`, the Windows inbox client.
+`RdpEngine.MsRdc` keeps the legacy `UseMsRdc` behavior for existing installations.
+The [experimental IronRDP engine](docs/articles/getting-started.md#choose-an-embedded-engine)
+uses its own Windows ActiveX control on x64 or ARM64.
+
+To try IronRDP, enable its native DLL in the **application** project.
+
+```xml
+<PropertyGroup>
+  <MsRdpExIronRdpAx>true</MsRdpExIronRdpAx>
+</PropertyGroup>
+```
+
+Then select it before calling `Connect()`.
+
+```csharp
+control.RdpConfiguration.Engine = RdpEngine.IronRdp;
+```
+
+The demo already includes the DLL. Select **Embedded** and **IronRDP (experimental)** in the connection panel.
+Use **Auto** or client version 7–12. The library enables NLA and requires a trusted server certificate with a matching name by default for IronRDP.
+The interactive demo opts into the [native certificate warning](docs/articles/getting-started.md#certificate-warnings) so you can review a failed check and decide whether to continue.
+External sessions continue to use the Microsoft launcher.
+
 ## Building from Source
 
 The repository's `NuGet.Config` restores packages exclusively from nuget.org and clears inherited package sources and source mappings. Machine and user feed settings remain unchanged. Building the repository requires the .NET 11 SDK; running both test targets requires both Windows Desktop runtimes. Build the solution with `dotnet build src/RoyalApps.Community.Rdp.slnx -c Release`.
@@ -143,7 +169,7 @@ If gateway-specific credentials are configured through `Gateway.GatewayHostname`
 
 ### Embedded RD Gateway Isolation
 
-Embedded sessions automatically load MsRdpEx hooks whenever `Gateway.GatewayUsageMethod` is not `Never`, including default gateway settings without an explicit hostname. This enables the gateway RPC binding isolation introduced in MsRdpEx 2026.9.21.0, which addresses failures when opening a second simultaneous gateway connection in the same process. Logging and session capture can remain disabled.
+Embedded Microsoft clients automatically load MsRdpEx hooks whenever `Gateway.GatewayUsageMethod` is not `Never`, including default gateway settings without an explicit hostname. This enables the gateway RPC binding isolation introduced in MsRdpEx 2026.9.21.0, which addresses failures when opening a second simultaneous gateway connection in the same process. Logging and session capture can remain disabled.
 
 Gateway isolation is enabled by default and is process-wide. To disable it, set `MSRDPEX_GATEWAY_UNIQUE_BINDING=0` before MsRdpEx loads. The library honors this startup override without assigning `GatewayIsolationEnabled`; existing bindings retain their behavior. External sessions continue to use `External.UseMsRdpExHooks` to select hook-based launching.
 

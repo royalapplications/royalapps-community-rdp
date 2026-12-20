@@ -70,7 +70,7 @@ public interface IRdpClient : IDisposable
     string AuthenticationServiceClass { get; set; }
 
     /// <summary>
-    /// Gets or sets the name of the underlying RDP ActiveX implementation, for example <c>mstsc</c> or <c>msrdc</c>.
+    /// Gets or sets the name of the underlying RDP ActiveX implementation, such as <c>mstsc</c>, <c>msrdc</c> or <c>ironrdp</c>.
     /// </summary>
     string AxName { get; set; }
 

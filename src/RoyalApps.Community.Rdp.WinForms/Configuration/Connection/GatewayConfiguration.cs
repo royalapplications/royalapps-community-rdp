@@ -96,6 +96,7 @@ public class GatewayConfiguration : ExpandableObjectConverter
     /// <see>
     ///     <cref>https://docs.microsoft.com/en-us/windows/win32/termserv/imsrdpclienttransportsettings2-gatewaypassword</cref>
     /// </see>
+    [PasswordPropertyText(true)]
     [TypeConverter(typeof(SensitiveStringConverter))]
     public SensitiveString? GatewayPassword { get; set; }
 
@@ -106,6 +107,7 @@ public class GatewayConfiguration : ExpandableObjectConverter
     /// Embedded mode protects the token with Windows DPAPI before assigning it to the ActiveX control.
     /// External mode writes <c>gatewayaccesstoken</c> into the temporary <c>.rdp</c> file.
     /// </summary>
+    [PasswordPropertyText(true)]
     [TypeConverter(typeof(SensitiveStringConverter))]
     public SensitiveString? GatewayAccessToken { get; set; }
 

@@ -1,4 +1,5 @@
-﻿using System;
+using System;
+using System.ComponentModel;
 using RoyalApps.Community.Rdp.WinForms.Configuration.Applications;
 using RoyalApps.Community.Rdp.WinForms.Configuration.Connection;
 using RoyalApps.Community.Rdp.WinForms.Configuration.Display;
@@ -21,6 +22,22 @@ public class RdpClientConfiguration
     public RdpSessionMode SessionMode { get; set; }
 
     /// <summary>
+    /// Selects the embedded ActiveX engine. Defaults to <see cref="RdpEngine.Mstsc"/>.
+    /// IronRDP requires a matching native DLL and never falls back to a Microsoft client.
+    /// </summary>
+    public RdpEngine Engine
+    {
+        get;
+        set
+        {
+            field = value;
+            // Reflect the engine defaults in property editors without overwriting explicit choices.
+            Credentials.DefaultEngine = value;
+            Security.DefaultEngine = value;
+        }
+    }
+
+    /// <summary>
     /// Specifies the name of the server to which the current control is connected.
     /// The new server name. This parameter can be a DNS name or IP address.
     /// This property must be set before calling the Connect method. It is the only property that must be set before connecting.
@@ -40,6 +57,7 @@ public class RdpClientConfiguration
 
     /// <summary>
     /// The client version to use. By default (value is 0) the highest available client will be used.
+    /// IronRDP requires version 7 or later.
     /// </summary>
     public int ClientVersion { get; set; }
 
@@ -53,17 +71,32 @@ public class RdpClientConfiguration
     public string? PluginDlls { get; set; }
 
     /// <summary>
-    /// When <see langword="true"/>, the Microsoft Remote Desktop Client is used when available instead of the legacy MSTSC ActiveX control.
+    /// Compatibility alias for the legacy <see cref="RdpEngine.MsRdc"/> selection.
+    /// Use <see cref="Engine"/> for new code.
     /// </summary>
-    public bool UseMsRdc { get; set; }
+    [Browsable(false)]
+    public bool UseMsRdc
+    {
+#pragma warning disable CS0618 // Preserve the existing MSRDC compatibility alias.
+        get => Engine == RdpEngine.MsRdc;
+        set
+        {
+            if (value)
+                Engine = RdpEngine.MsRdc;
+            else if (Engine == RdpEngine.MsRdc)
+                Engine = RdpEngine.Mstsc;
+        }
+#pragma warning restore CS0618
+    }
 
     /// <summary>
-    /// Gets or sets the directory that is probed first for Microsoft Remote Desktop Client files such as <c>rdclientax.dll</c>.
+    /// Gets or sets the path to the legacy Microsoft Remote Desktop Client's <c>rdclientax.dll</c>.
     /// </summary>
     public string? MsRdcPath { get; set; }
 
     /// <summary>
     /// When <see langword="true"/>, process-wide MsRdpEx logging is enabled and written to <see cref="LogFilePath"/>.
+    /// This setting applies to Microsoft clients. The IronRDP control runs without the MsRdpEx hook.
     /// All controls in a process should use the same logging configuration.
     /// </summary>
     public bool LogEnabled { get; set; }
@@ -81,7 +114,15 @@ public class RdpClientConfiguration
     /// <summary>
     /// The credential configuration used to log on to the remote desktop session.
     /// </summary>
-    public CredentialConfiguration Credentials { get; set; } = new();
+    public CredentialConfiguration Credentials
+    {
+        get;
+        set
+        {
+            field = value;
+            field.DefaultEngine = Engine;
+        }
+    } = new();
 
     /// <summary>
     /// Connection related configuration and settings.
@@ -135,7 +176,15 @@ public class RdpClientConfiguration
     /// <summary>
     /// Security related settings for the remote desktop connection.
     /// </summary>
-    public SecurityConfiguration Security { get; set; } = new();
+    public SecurityConfiguration Security
+    {
+        get;
+        set
+        {
+            field = value;
+            field.DefaultEngine = Engine;
+        }
+    } = new();
 
     /// <summary>
     /// External client launch settings used when <see cref="SessionMode"/> is <see cref="RdpSessionMode.External"/>.

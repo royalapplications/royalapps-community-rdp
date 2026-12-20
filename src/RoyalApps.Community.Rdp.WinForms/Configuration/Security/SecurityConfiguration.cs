@@ -9,13 +9,26 @@ namespace RoyalApps.Community.Rdp.WinForms.Configuration.Security;
 [TypeConverter(typeof(ExpandableObjectConverter))]
 public class SecurityConfiguration : ExpandableObjectConverter
 {
+    private AuthenticationLevel? _authenticationLevel;
+    internal RdpEngine DefaultEngine { get; set; }
+
+    internal AuthenticationLevel GetAuthenticationLevel(RdpEngine engine) =>
+        _authenticationLevel ?? (engine == RdpEngine.IronRdp
+            ? AuthenticationLevel.ServerAuthenticationRequired
+            : AuthenticationLevel.NoAuthenticationOfServer);
+
     /// <summary>
     /// Specifies the authentication level to use for the connection.
+    /// IronRDP requires server authentication by default. Microsoft clients retain the legacy default.
     /// </summary>
     /// <seealso>
     ///     <cref>https://learn.microsoft.com/en-us/windows/win32/termserv/imsrdpclientadvancedsettings4-authenticationlevel</cref>
     /// </seealso>
-    public AuthenticationLevel AuthenticationLevel { get; set; } = AuthenticationLevel.NoAuthenticationOfServer;
+    public AuthenticationLevel AuthenticationLevel
+    {
+        get => GetAuthenticationLevel(DefaultEngine);
+        set => _authenticationLevel = value;
+    }
 
     /// <summary>
     /// Retrieves or specifies whether the ActiveX control should attempt to connect to the server for administrative purposes.

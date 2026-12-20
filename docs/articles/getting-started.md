@@ -32,6 +32,60 @@ The package requires Devolutions.MsRdpEx's legacy COM interop because its public
 
 The build fails with an actionable error if generated or disabled MsRdpEx interop is selected.
 
+## Choose an embedded engine
+
+Set `control.RdpConfiguration.Engine` before connecting. The choice applies to that control's next embedded connection.
+
+| Engine | Behavior |
+| --- | --- |
+| `RdpEngine.Mstsc` | Default. Uses the Windows `mstscax.dll` control. |
+| `RdpEngine.MsRdc` | Legacy compatibility. Uses `rdclientax.dll` if installed, otherwise falls back to MSTSC. Existing `UseMsRdc` callers keep this behavior. |
+| `RdpEngine.IronRdp` | Experimental. Loads `ironrdpax.dll` directly and reports an error if unavailable. Requires an x64 or ARM64 process. |
+
+For IronRDP, add the following property to the **host application's** project file. This opts into deploying the native DLL from the existing MsRdpEx package.
+
+```xml
+<PropertyGroup>
+  <MsRdpExIronRdpAx>true</MsRdpExIronRdpAx>
+</PropertyGroup>
+```
+
+Select the engine separately at runtime.
+
+```csharp
+using RoyalApps.Community.Rdp.WinForms.Configuration;
+
+control.RdpConfiguration.Engine = RdpEngine.IronRdp;
+```
+
+The demo enables deployment for you. Choose **Embedded** and then **IronRDP (experimental)**.
+The client version selects the ActiveX wrapper. Leave it on **Auto** or choose version 7–12 for IronRDP.
+See the [engine limitations](./support-matrix.md#ironrdp-preview) before switching an existing profile.
+
+### Certificate warnings
+
+The library enables `Credentials.NetworkLevelAuthentication` and sets `Security.AuthenticationLevel` to `ServerAuthenticationRequired` by default for IronRDP.
+The interactive demo asks the client to show its native warning if verification fails. To enable the same behavior in your application, set this before connecting.
+
+```csharp
+using RoyalApps.Community.Rdp.WinForms.Configuration.Connection;
+
+control.RdpConfiguration.Security.AuthenticationLevel = AuthenticationLevel.PromptIfAuthenticationFails;
+```
+
+IronRDP checks the server name and certificate chain. A valid certificate needs no prompt.
+If a warning appears, compare the SHA-256 fingerprint with one obtained from a trusted source before choosing **Continue**. Choose **Cancel** if you cannot verify it.
+Leave **Don't ask me again** unchecked to accept only for this connection. For eligible errors, checking it saves a certificate exception for that host in the Windows Remote Desktop client store.
+
+The [IronRDP dialog](https://github.com/Devolutions/IronRDP/blob/ironrdp-activex-v0.1.0/crates/ironrdp-activex/README.md#L577-L596) needs `TaskDialogIndirect` from Windows Common Controls v6.
+Declare the [Common Controls v6 dependency](https://learn.microsoft.com/en-us/windows/win32/controls/cookbook-overview) in your application's manifest and reference it with `<ApplicationManifest>app.manifest</ApplicationManifest>` in the application project.
+Launch the compiled `.exe` so Windows loads that manifest. Enabling WinForms visual styles alone may leave the native dialog unavailable, in which case IronRDP rejects the certificate.
+
+To require successful verification in the demo, choose **Advanced Settings → Security → AuthenticationLevel → ServerAuthenticationRequired**.
+
+Switching engines only changes defaults. If your application explicitly sets either option, that value still applies.
+Review existing profiles before switching, especially if they set `NoAuthenticationOfServer`, which disables certificate verification in IronRDP.
+
 ## Basic Setup
 
 Create the control and configure a basic embedded session:
@@ -107,7 +161,7 @@ Security configuration notes:
 
 ## Embedded RD Gateway Isolation
 
-Starting with version 2.0.4, embedded sessions automatically load MsRdpEx hooks whenever `Gateway.GatewayUsageMethod` is not `Never`. This includes `Always`, `OnDemand`, `UseDefaultSettings`, and `BypassLocalAddresses`. Default gateway settings do not require an explicit hostname to activate hooks.
+Starting with version 2.0.4, embedded Microsoft clients automatically load MsRdpEx hooks whenever `Gateway.GatewayUsageMethod` is not `Never`. This includes `Always`, `OnDemand`, `UseDefaultSettings`, and `BypassLocalAddresses`. Default gateway settings do not require an explicit hostname to activate hooks.
 
 MsRdpEx 2026.9.21.0 enables gateway RPC binding isolation by default to address failures when opening a second simultaneous embedded gateway connection in the same process. Logging and session capture can remain disabled; gateway-only hook activation does not enable the new output presenter.
 
@@ -117,7 +171,7 @@ External sessions continue to select hook-based launching through `External.UseM
 
 ## MsRdpEx Logging
 
-For embedded sessions, set `LogEnabled`, `LogLevel`, and `LogFilePath` before connecting:
+For embedded Microsoft clients, set `LogEnabled`, `LogLevel`, and `LogFilePath` before connecting.
 
 ```csharp
 control.RdpConfiguration.LogEnabled = true;

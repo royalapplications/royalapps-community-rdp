@@ -2,6 +2,7 @@ namespace RoyalApps.Community.Rdp.WinForms.Controls.ActiveX;
 
 internal static class RdpProperties
 {
+    public const string AllowRelativeMouseMode = "AllowRelativeMouseMode";
     public const string BaseProperties = "BaseProperties";
     public const string CoreProperties = "CoreProperties";
     public const string DesktopScaleFactor = "DesktopScaleFactor";

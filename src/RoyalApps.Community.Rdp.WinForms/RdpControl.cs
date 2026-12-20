@@ -1,9 +1,10 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 using Windows.Win32;
@@ -706,13 +707,8 @@ public class RdpControl : UserControl
                 return;
             default:
                 var extendedDisconnectReasonCode = TryGetExtendedDisconnectReasonCode();
-                var description = e.discReason switch
-                {
-                    0 => "No information is available. (Disconnect Reason = 0).",
-                    1 => "Local disconnection. (Disconnect Reason = 1).",
-                    2 => "Remote disconnection by user. (Disconnect Reason = 2).",
-                    _ => RdpClient.GetErrorDescription(e.discReason)
-                };
+                var isIronRdp = RdpClient.IsIronRdp();
+                var description = GetDisconnectDescription(e.discReason, isIronRdp, RdpClient.GetErrorDescription);
 
                 // shows an error message instead of the disconnect hint and closes the tab
                 var showError = true;
@@ -734,7 +730,11 @@ public class RdpControl : UserControl
                         break;
                 }
 
-                var userInitiated = e.discReason is > 0 and < 4;
+                // IronRDP reports an API-initiated disconnect as (0, exDiscReasonAPIInitiatedDisconnect).
+                var userInitiated = e.discReason is > 0 and < 4 ||
+                                    (isIronRdp && e.discReason == 0 && extendedDisconnectReasonCode == 1);
+                if (isIronRdp && !WasSuccessfullyConnected && !userInitiated)
+                    showError = true;
 
                 var ea = new DisconnectedEventArgs
                 {
@@ -770,6 +770,34 @@ public class RdpControl : UserControl
         }
     }
 
+    internal static string GetDisconnectDescription(int reason, bool isIronRdp, Func<int, string> getErrorDescription)
+    {
+        const string noInformation = "No information is available. (Disconnect Reason = 0).";
+        switch (reason)
+        {
+            case 0 when isIronRdp:
+                // IronRDP keeps a specific description even for (0, 0), e.g. a CredSSP failure.
+                // Read it during the event while the control still holds that reason pair.
+                try
+                {
+                    var description = getErrorDescription(reason);
+                    return string.IsNullOrWhiteSpace(description) ? noInformation : description;
+                }
+                catch (Exception ex) when (ex is COMException or InvalidComObjectException or InvalidOperationException)
+                {
+                    return noInformation;
+                }
+            case 0:
+                return noInformation;
+            case 1:
+                return "Local disconnection. (Disconnect Reason = 1).";
+            case 2:
+                return "Remote disconnection by user. (Disconnect Reason = 2).";
+            default:
+                return getErrorDescription(reason);
+        }
+    }
+
     internal static bool ShouldScheduleSmartReconnectFallback(int disconnectReason, bool smartReconnectInProgress) =>
         disconnectReason == 4360 && smartReconnectInProgress;
 
@@ -783,6 +811,9 @@ public class RdpControl : UserControl
 
     private void ApplyInitialScaling()
     {
+        if (RdpClient == null)
+            return;
+
         _currentZoomLevel = RdpConfiguration.Display.AutoScaling
             ? LogicalToDeviceUnits(100) :
             RdpConfiguration.Display.InitialZoomLevel;
@@ -804,7 +835,7 @@ public class RdpControl : UserControl
                 return;
 
             var scaleFactor = _currentZoomLevel / 100.00;
-            RdpClient!.DesktopWidth = (int)(currentClientSize.Width / scaleFactor);
+            RdpClient.DesktopWidth = (int)(currentClientSize.Width / scaleFactor);
             RdpClient.DesktopHeight = (int)(currentClientSize.Height / scaleFactor);
             LogDebugSizing(
                 "ApplyInitialScaling local-scaling assigned",
@@ -816,10 +847,20 @@ public class RdpControl : UserControl
 
         if (!RdpConfiguration.Display.HasDesktopSize)
         {
-            RdpClient!.DesktopWidth = 0;
-            RdpClient.DesktopHeight = 0;
+            // IronRDP sends the supplied dimensions verbatim. Keep its nonzero default
+            // when the host does not yet have a usable size.
+            if (!RdpClient.IsIronRdp())
+            {
+                RdpClient.DesktopWidth = 0;
+                RdpClient.DesktopHeight = 0;
+            }
+            else if (currentClientSize is { Width: > 0, Height: > 0 })
+            {
+                RdpClient.DesktopWidth = currentClientSize.Width;
+                RdpClient.DesktopHeight = currentClientSize.Height;
+            }
             LogDebugSizing(
-                "ApplyInitialScaling automatic-sizing preserved",
+                "ApplyInitialScaling automatic size",
                 currentClientSize,
                 RdpClient.DesktopWidth,
                 RdpClient.DesktopHeight);
@@ -827,7 +868,7 @@ public class RdpControl : UserControl
 
         try
         {
-            RdpClient!.DeviceScaleFactor = GetDeviceScaleFactor(_currentZoomLevel); // must be 100, 140 or 180
+            RdpClient.DeviceScaleFactor = GetDeviceScaleFactor(_currentZoomLevel); // must be 100, 140 or 180
             RdpClient.DesktopScaleFactor = GetDesktopScaleFactor(_currentZoomLevel); // must be 100, 125, 150 or 200
         }
         catch (Exception ex)
@@ -883,10 +924,19 @@ public class RdpControl : UserControl
 
     private void CreateRdpClient(RdpConnectionContext connectionContext)
     {
-        var msTscAxDllPath = GetMsTscAxDllPath();
-        var msRdcAxDllPath = GetRdClientAxDllPath();
-        var useMsRdc = RdpConfiguration.UseMsRdc && !string.IsNullOrWhiteSpace(msRdcAxDllPath);
-        var enableMsRdpExHook = MsRdpExHookPolicy.ShouldEnable(
+        var msRdcAxDllPath = RdpConfiguration.UseMsRdc ? GetRdClientAxDllPath() : null;
+        if (RdpConfiguration.UseMsRdc && string.IsNullOrWhiteSpace(msRdcAxDllPath))
+        {
+            Logger.LogDebug("Legacy MSRDC was requested but rdclientax.dll is missing. Using MSTSC.");
+            RdpConfiguration.UseMsRdc = false;
+        }
+
+        var engine = RdpConfiguration.Engine;
+        var useMsRdc = RdpConfiguration.UseMsRdc;
+        var useIronRdp = engine == RdpEngine.IronRdp;
+        // IronRDP implements the extensions directly. Keep the Microsoft loader and its
+        // process-wide environment out of the IronRDP activation path.
+        var enableMsRdpExHook = !useIronRdp && MsRdpExHookPolicy.ShouldEnable(
             useMsRdc,
             EnableSessionCapture,
             RdpConfiguration.LogEnabled,
@@ -903,13 +953,13 @@ public class RdpControl : UserControl
                     RdpConfiguration.LogFilePath,
                     Logger);
             }
-            ConfigureMsRdpExLoaderEnvironment(useMsRdc, msTscAxDllPath, msRdcAxDllPath);
+            ConfigureMsRdpExLoaderEnvironment(useMsRdc, GetMsTscAxDllPath(), msRdcAxDllPath);
         }
 
         RdpClient = RdpClientFactory.Create(
             RdpConfiguration.ClientVersion,
             enableMsRdpExHook && MsRdpExManager.Instance.AxHookEnabled ? MsRdpExManager.Instance.CoreApi.MsRdpExDllPath : null,
-            useMsRdc);
+            engine);
         _embeddedClientCreatedTimestamp = Stopwatch.GetTimestamp();
         _embeddedClientCounted = true;
         var liveClientCount = Interlocked.Increment(ref _liveEmbeddedClientCount);
@@ -933,6 +983,11 @@ public class RdpControl : UserControl
             var control = (Control) RdpClient;
             control.Dock = DockStyle.Fill;
             Controls.Add(control);
+            // CreateControl skips hidden parents and inactive tabs. IronRDP needs an
+            // active child before the mapper can access its settings interfaces.
+            if (useIronRdp && !control.IsHandleCreated)
+                _ = control.Handle;
+
             if (_connectingOverlayPanel.Visible)
                 _connectingOverlayPanel.BringToFront();
 
@@ -942,19 +997,7 @@ public class RdpControl : UserControl
                 RdpConfiguration.Display.DesktopWidth,
                 RdpConfiguration.Display.DesktopHeight);
 
-            if (useMsRdc)
-            {
-                Logger.LogDebug("Microsoft Remote Desktop Client (rdclientax.dll) will be used");
-            }
-            else
-            {
-                if (RdpConfiguration.UseMsRdc && string.IsNullOrWhiteSpace(msRdcAxDllPath))
-                    Logger.LogDebug("Microsoft Remote Desktop Client will not be used, rdclientax.dll was not found");
-
-                RdpConfiguration.UseMsRdc = false;
-            }
-
-            if (useMsRdc || EnableSessionCapture)
+            if (useMsRdc || (EnableSessionCapture && !useIronRdp))
             {
                 // The new output presenter is only needed for the modern rdclient ActiveX or explicit session capture.
                 try
@@ -969,7 +1012,18 @@ public class RdpControl : UserControl
 
             EmbeddedRdpClientConfigurationMapper.Apply(this, connectionContext);
 
-            if (enableMsRdpExHook && EnableSessionCapture && MsRdpExManager.Instance.AxHookEnabled)
+            if (useIronRdp)
+            {
+                var instance = RdpInstance.FromOcx(RdpClient.GetOcx()!);
+                _msRdpExSessionId = instance.SessionId;
+                if (EnableSessionCapture)
+                {
+                    _rdpInstance = instance.iface;
+                    _outputPresenterHandle = new HWND(RdpClient.Handle);
+                    _rdpInstance.SetOutputMirrorEnabled(true);
+                }
+            }
+            else if (enableMsRdpExHook && EnableSessionCapture && MsRdpExManager.Instance.AxHookEnabled)
             {
                 _outputPresenterHandle = GetOutputPresenterHandle(RdpClient.Handle);
                 MsRdpExManager.Instance.CoreApi.iface.OpenInstanceForWindowHandle(_outputPresenterHandle, out var instance);
@@ -1221,7 +1275,7 @@ public class RdpControl : UserControl
                 0,
                 0,
                 GetDesktopScaleFactor(desiredZoomLevel),
-                GetDeviceScaleFactor(desiredZoomLevel)
+                GetLiveDeviceScaleFactor(desiredZoomLevel)
             );
         }
         catch (Exception ex)
@@ -1356,7 +1410,7 @@ public class RdpControl : UserControl
                 0,
                 0,
                 GetDesktopScaleFactor(zoomLevel),
-                GetDeviceScaleFactor(zoomLevel)
+                GetLiveDeviceScaleFactor(zoomLevel)
             );
             return true;
         }
@@ -1367,6 +1421,10 @@ public class RdpControl : UserControl
 
         return false;
     }
+
+    // IronRDP accepts desktop scaling but requires a device scale of 100 for live updates.
+    private uint GetLiveDeviceScaleFactor(int zoomLevel) =>
+        RdpClient.IsIronRdp() ? 100u : GetDeviceScaleFactor(zoomLevel);
 
     private bool UpdateClientSizeWithReconnect()
     {
@@ -1524,7 +1582,8 @@ public class RdpControl : UserControl
 
     private Bitmap? GetBitmap()
     {
-        if (_rdpInstance is null)
+        var instance = _rdpInstance;
+        if (instance is null)
             return null;
 
         var hShadowDc = IntPtr.Zero;
@@ -1542,20 +1601,25 @@ public class RdpControl : UserControl
             ? RdpConfiguration.Display.DesktopHeight
             : Height;
 
-        if (!_rdpInstance.GetShadowBitmap(
-                ref hShadowDc,
-                ref hShadowBitmap,
-                ref shadowData,
-                ref shadowWidth,
-                ref shadowHeight,
-                ref shadowStep))
+        bool ReadFrame() => instance.GetShadowBitmap(
+            ref hShadowDc, ref hShadowBitmap, ref shadowData, ref shadowWidth, ref shadowHeight, ref shadowStep);
+
+        if (!ReadFrame())
             return null;
 
-        _rdpInstance.LockShadowBitmap();
-        var bitmap = ShadowToBitmap(_outputPresenterHandle, new HDC(hShadowDc), (int)shadowWidth, (int)shadowHeight, captureWidth, captureHeight);
-        _rdpInstance.UnlockShadowBitmap();
+        instance.LockShadowBitmap();
+        try
+        {
+            // IronRDP can swap buffers between the initial probe and the lock.
+            if (RdpClient.IsIronRdp() && !ReadFrame())
+                return null;
 
-        return bitmap;
+            return ShadowToBitmap(_outputPresenterHandle, new HDC(hShadowDc), (int)shadowWidth, (int)shadowHeight, captureWidth, captureHeight);
+        }
+        finally
+        {
+            instance.UnlockShadowBitmap();
+        }
     }
 
     private Bitmap? ShadowToBitmap(HWND hWnd, HDC hShadowDc, int shadowWidth, int shadowHeight, int captureWidth, int captureHeight)

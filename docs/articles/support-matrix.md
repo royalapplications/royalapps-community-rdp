@@ -2,7 +2,17 @@
 
 `RoyalApps.Community.Rdp.WinForms` uses one shared `RdpClientConfiguration` model, but not every option is supported by both hosting modes.
 
-Use this page as the contract for which features are valid in `Embedded` and `External` mode.
+The matrix describes Microsoft clients. The experimental IronRDP engine has the following additional constraints.
+
+## IronRDP preview
+
+- Choose [IronRDP](./getting-started.md#choose-an-embedded-engine) for embedded desktop sessions on Windows x64 or ARM64. External mode and RemoteApp continue to use Microsoft clients.
+- Use `ClientVersion = 0` (Auto) or versions 7–12. IronRDP excludes the version 2 wrapper because it cannot apply RD Gateway and server authentication settings.
+- Use a direct connection or specify `GatewayUsageMethod.Always` with a gateway hostname. Use `GatewayCredsSource` to select username and password, smart card, or `ChooseLater`. Leave `GatewayUserSelectedCredsSource` at its default. This integration does not support gateway access tokens or direct-first gateway fallback.
+- Microsoft Entra authentication (`EnableRdsAadAuth`), hardware presentation, point-of-service device redirection and the library's Hyper-V profile require a Microsoft client.
+- `Input.RelativeMouseMode` enables the IronRDP relative pointer toggle when negotiated by the server. IronRDP handles output mirroring directly. Microsoft presenter hooks, gateway isolation and MsRdpEx native logging settings do not apply.
+
+See the [IronRDP ActiveX documentation](https://github.com/Devolutions/IronRDP/blob/ironrdp-activex-v0.1.0/crates/ironrdp-activex/README.md) for additional protocol and ActiveX limitations.
 
 ## Feature Matrix
 

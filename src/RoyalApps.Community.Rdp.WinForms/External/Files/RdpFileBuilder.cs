@@ -39,10 +39,10 @@ internal static class RdpFileBuilder
         SetInteger(settings, "session bpp", MapColorDepth(configuration.Display.ColorDepth));
         SetInteger(settings, "smart sizing", (configuration.Display.ResizeBehavior == ResizeBehavior.SmartSizing).ToInt());
         SetInteger(settings, "displayconnectionbar", configuration.Display.DisplayConnectionBar.ToInt());
-        SetInteger(settings, "authentication level", (int)configuration.Security.AuthenticationLevel);
+        SetInteger(settings, "authentication level", (int)configuration.Security.GetAuthenticationLevel(configuration.Engine));
         SetInteger(settings, "administrative session", configuration.Security.ConnectToAdministerServer.ToInt());
         SetInteger(settings, "public mode", configuration.Security.PublicMode.ToInt());
-        SetInteger(settings, "enablecredsspsupport", configuration.Credentials.NetworkLevelAuthentication.ToInt());
+        SetInteger(settings, "enablecredsspsupport", configuration.Credentials.GetNetworkLevelAuthentication(configuration.Engine).ToInt());
         SetInteger(settings, "compression", configuration.Connection.Compression.ToInt());
         SetInteger(settings, "autoreconnection enabled", configuration.Connection.EnableAutoReconnect.ToInt());
         SetInteger(settings, "autoreconnect max retries", configuration.Connection.MaxReconnectAttempts);

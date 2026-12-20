@@ -40,7 +40,8 @@ public sealed class ExternalSessionConfiguration
     public bool UseCredentialManager { get; set; } = true;
 
     /// <summary>
-    /// Gets or sets the credential target name. When not set, a <c>TERMSRV/...</c> target is derived from the configured server and port.
+    /// Gets or sets the credential target name. The default is <c>TERMSRV/&lt;server&gt;</c> for every port.
+    /// Use distinct loopback addresses for tunnels that need independent credentials.
     /// </summary>
     public string? CredentialTarget { get; set; }
 

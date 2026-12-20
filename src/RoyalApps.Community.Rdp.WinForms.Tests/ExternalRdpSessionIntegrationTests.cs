@@ -5,6 +5,7 @@ using System.IO;
 using Microsoft.Extensions.Logging.Abstractions;
 using RoyalApps.Community.Rdp.WinForms.Configuration;
 using RoyalApps.Community.Rdp.WinForms.Configuration.Internal;
+using RoyalApps.Community.Rdp.WinForms.Controls.Events;
 using RoyalApps.Community.Rdp.WinForms.External.Files;
 using RoyalApps.Community.Rdp.WinForms.External.Runtime;
 using Xunit;
@@ -13,6 +14,106 @@ namespace RoyalApps.Community.Rdp.WinForms.Tests;
 
 public sealed class ExternalRdpSessionIntegrationTests
 {
+    [Fact]
+    public void Connect_KeepsCredentialsAfterLaunchUntilTheProcessExits()
+    {
+        var tempDirectory = CreateTemporaryDirectory();
+        try
+        {
+            var configuration = CreateConfiguration(tempDirectory);
+            configuration.External.UseMsRdpExHooks = true;
+            var dependencies = new FakeExternalRdpSessionDependencies();
+            using var session = new ExternalRdpSession(NullLogger.Instance, dependencies);
+            var launched = false;
+            session.Connected += (_, _) => launched = true;
+
+            session.Connect(RdpConnectionContextFactory.Create(configuration));
+            Assert.True(launched);
+            Assert.True(dependencies.CredentialScopesCreated);
+            Assert.False(dependencies.CredentialScopesDisposed);
+            dependencies.Process.RaiseExited();
+            Assert.True(dependencies.CredentialScopesDisposed);
+        }
+        finally
+        {
+            TryDeleteDirectory(tempDirectory);
+        }
+    }
+
+    [Fact]
+    public void ProcessExit_ReportsLauncherFailureWhenTheUnderlyingProcessRaisesExited()
+    {
+        using var nativeProcess = new Process();
+        var dependencies = new FakeExternalRdpSessionDependencies();
+        dependencies.Process.UnderlyingProcess = nativeProcess;
+        using var session = new ExternalRdpSession(NullLogger.Instance, dependencies);
+        DisconnectedEventArgs? disconnected = null;
+        session.Disconnected += (_, args) => disconnected = args;
+        session.Connect(RdpConnectionContextFactory.Create(CreateConfiguration(Path.GetTempPath())));
+
+        dependencies.Process.RaiseExited(17);
+
+        Assert.NotNull(disconnected);
+        Assert.Equal(dependencies.Process.Id, disconnected.ExternalProcessId);
+        Assert.Equal(17, disconnected.DisconnectCode);
+        Assert.True(disconnected.ShowError);
+        Assert.False(disconnected.UserInitiated);
+        Assert.True(dependencies.CredentialScopesDisposed);
+    }
+
+    [Fact]
+    public void ProcessExit_ReleasesCredentialsAndDisconnectsEvenIfWindowNotificationFails()
+    {
+        var dependencies = new FakeExternalRdpSessionDependencies();
+        using var session = new ExternalRdpSession(NullLogger.Instance, dependencies);
+        var disconnected = false;
+        session.Disconnected += (_, _) => disconnected = true;
+        session.WindowChanged += (_, _) => throw new InvalidOperationException("Host has already closed.");
+        session.Connect(RdpConnectionContextFactory.Create(CreateConfiguration(Path.GetTempPath())));
+
+        dependencies.Process.RaiseExited();
+
+        Assert.True(disconnected);
+        Assert.True(dependencies.CredentialScopesDisposed);
+        Assert.False(File.Exists(dependencies.CreatedLease!.FilePath));
+    }
+
+    [Fact]
+    public void Connect_ReleasesCredentialsWhenLauncherHasAlreadyExited()
+    {
+        var tempDirectory = CreateTemporaryDirectory();
+        try
+        {
+            var dependencies = new FakeExternalRdpSessionDependencies();
+            dependencies.Process.ExitOnEnable = true;
+            using var session = new ExternalRdpSession(NullLogger.Instance, dependencies);
+            var launched = false;
+            session.Connected += (_, _) => launched = true;
+
+            session.Connect(RdpConnectionContextFactory.Create(CreateConfiguration(tempDirectory)));
+            Assert.False(launched);
+            Assert.True(dependencies.CredentialScopesDisposed);
+            Assert.False(File.Exists(dependencies.CreatedLease!.FilePath));
+        }
+        finally
+        {
+            TryDeleteDirectory(tempDirectory);
+        }
+    }
+
+    [Fact]
+    public void Connect_ReleasesCredentialsWhenTheRdpFileCannotBeCreated()
+    {
+        var configuration = CreateConfiguration(Path.GetTempPath());
+        var dependencies = new FakeExternalRdpSessionDependencies { FileCreationException = new IOException() };
+        using var session = new ExternalRdpSession(NullLogger.Instance, dependencies);
+
+        Assert.Throws<IOException>(() => session.Connect(RdpConnectionContextFactory.Create(configuration)));
+        Assert.True(dependencies.CredentialScopesCreated);
+        Assert.True(dependencies.CredentialScopesDisposed);
+        Assert.Null(dependencies.StartInfo);
+    }
+
     [Fact]
     public void Connect_ComposesLauncherArguments_TracksProcess_AndDeletesTemporaryFileOnDisconnect()
     {
@@ -123,6 +224,39 @@ public sealed class ExternalRdpSessionIntegrationTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Disconnect_KeepsLauncherAliveUntilChildShutdownFinishes(bool hasMainWindow)
+    {
+        var tempDirectory = CreateTemporaryDirectory();
+        try
+        {
+            var dependencies = new FakeExternalRdpSessionDependencies();
+            var process = dependencies.Process;
+            process.CloseMainWindowResult = hasMainWindow;
+            process.WaitForExitResult = false;
+            process.ExitDuringKill = true;
+            using var session = new ExternalRdpSession(NullLogger.Instance, dependencies);
+            var disconnects = 0;
+            session.Disconnected += (_, _) => disconnects++;
+            session.Connect(RdpConnectionContextFactory.Create(CreateConfiguration(tempDirectory)));
+
+            session.Disconnect();
+
+            Assert.True(process.KillCalled);
+            Assert.False(process.DisposedDuringKill);
+            Assert.True(process.DisposeCalled);
+            Assert.Equal(1, disconnects);
+            Assert.True(dependencies.CredentialScopesDisposed);
+            Assert.False(File.Exists(dependencies.CreatedLease!.FilePath));
+        }
+        finally
+        {
+            TryDeleteDirectory(tempDirectory);
+        }
+    }
+
     [Fact]
     public void Disconnect_DoesNotKillProcess_WhenGracefulShutdownFails_AndKillOnDisconnectIsDisabled()
     {
@@ -205,6 +339,8 @@ public sealed class ExternalRdpSessionIntegrationTests
 
         public Exception? StartProcessException { get; set; }
 
+        public Exception? FileCreationException { get; set; }
+
         public IDisposable? CreateCredentialScopes(RdpClientConfiguration configuration, Microsoft.Extensions.Logging.ILogger logger)
         {
             CredentialScopesCreated = true;
@@ -213,6 +349,9 @@ public sealed class ExternalRdpSessionIntegrationTests
 
         public ITemporaryRdpFileLease CreateTemporaryRdpFileLease(RdpConnectionContext connectionContext, Microsoft.Extensions.Logging.ILogger logger)
         {
+            if (FileCreationException is not null)
+                throw FileCreationException;
+
             CreatedLease = TemporaryRdpFileLease.Create(connectionContext, logger);
             return CreatedLease;
         }
@@ -255,7 +394,7 @@ public sealed class ExternalRdpSessionIntegrationTests
     {
         public event EventHandler? Exited;
 
-        public Process? UnderlyingProcess => null;
+        public Process? UnderlyingProcess { get; set; }
 
         public int Id { get; } = 1234;
 
@@ -263,7 +402,18 @@ public sealed class ExternalRdpSessionIntegrationTests
 
         public int ExitCode { get; private set; }
 
-        public bool EnableRaisingEvents { get; set; }
+        public bool ExitOnEnable { get; set; }
+
+        public bool EnableRaisingEvents
+        {
+            get;
+            set
+            {
+                field = value;
+                if (value && ExitOnEnable)
+                    RaiseExited();
+            }
+        }
 
         public int CloseMainWindowCallCount { get; private set; }
 
@@ -274,6 +424,10 @@ public sealed class ExternalRdpSessionIntegrationTests
         public bool WaitForExitResult { get; set; } = true;
 
         public bool KillCalled { get; private set; }
+
+        public bool ExitDuringKill { get; set; }
+
+        public bool DisposedDuringKill { get; private set; }
 
         public bool DisposeCalled { get; private set; }
 
@@ -298,8 +452,13 @@ public sealed class ExternalRdpSessionIntegrationTests
 
         public void Kill(bool entireProcessTree)
         {
-            KillCalled = true;
+            KillCalled = entireProcessTree;
             HasExited = true;
+            if (ExitDuringKill)
+            {
+                RaiseExited();
+                DisposedDuringKill = DisposeCalled;
+            }
         }
 
         public void Dispose()
@@ -311,7 +470,7 @@ public sealed class ExternalRdpSessionIntegrationTests
         {
             HasExited = true;
             ExitCode = exitCode;
-            Exited?.Invoke(this, EventArgs.Empty);
+            Exited?.Invoke((object?)UnderlyingProcess ?? this, EventArgs.Empty);
         }
     }
 

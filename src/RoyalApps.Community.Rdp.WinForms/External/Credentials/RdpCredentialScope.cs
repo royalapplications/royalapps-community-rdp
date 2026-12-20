@@ -1,27 +1,35 @@
 using System;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Logging;
 
 namespace RoyalApps.Community.Rdp.WinForms.External.Credentials;
 
 internal sealed class RdpCredentialScope : IDisposable
 {
-    private readonly ILogger _logger;
-    private readonly string _targetName;
-    private readonly CredentialType _credentialType;
-    private readonly StoredCredentialSnapshot? _originalCredential;
-    private readonly bool _hasTemporaryCredential;
+    // All clients sharing a store see the same host key, regardless of transport port.
+    // Coordinate both the first write and the last restore under the same lock.
+    private static readonly ConditionalWeakTable<ICredentialStore, Dictionary<string, Entry>> Active = new();
 
-    private RdpCredentialScope(
-        string targetName,
-        CredentialType credentialType,
-        StoredCredentialSnapshot? originalCredential,
-        bool hasTemporaryCredential,
-        ILogger logger)
+    private sealed class Entry(CredentialType type, StoredCredentialSnapshot? original, bool temporary)
     {
+        internal CredentialType Type { get; } = type;
+        internal StoredCredentialSnapshot? Original { get; } = original;
+        internal bool Temporary { get; } = temporary;
+        internal int Users { get; set; } = 1;
+    }
+
+    private readonly ICredentialStore _store;
+    private readonly Dictionary<string, Entry> _entries;
+    private readonly string _targetName;
+    private readonly ILogger _logger;
+    private bool _disposed;
+
+    private RdpCredentialScope(ICredentialStore store, Dictionary<string, Entry> entries, string targetName, ILogger logger)
+    {
+        _store = store;
+        _entries = entries;
         _targetName = targetName;
-        _credentialType = credentialType;
-        _originalCredential = originalCredential;
-        _hasTemporaryCredential = hasTemporaryCredential;
         _logger = logger;
     }
 
@@ -39,48 +47,61 @@ internal sealed class RdpCredentialScope : IDisposable
         ArgumentNullException.ThrowIfNull(logger);
 
         credentialStore ??= WindowsCredentialStore.Instance;
-        credentialStore.TryRead(targetName, out var originalCredential);
-
-        if (originalCredential is not null &&
-            string.Equals(originalCredential.UserName, userName, StringComparison.OrdinalIgnoreCase) &&
-            originalCredential.MatchesPassword(password))
+        var entries = Active.GetValue(credentialStore, static _ => new(StringComparer.OrdinalIgnoreCase));
+        lock (entries)
         {
-            logger.LogDebug("Using existing Windows credential for {TargetName}.", targetName);
-            return new RdpCredentialScope(targetName, originalCredential.Type, originalCredential, hasTemporaryCredential: false, logger);
+            credentialStore.TryRead(targetName, out var current);
+            var matches = current is not null &&
+                          string.Equals(current.UserName, userName, StringComparison.OrdinalIgnoreCase) &&
+                          current.MatchesPassword(password);
+
+            if (entries.TryGetValue(targetName, out var active))
+            {
+                if (!matches)
+                    throw new InvalidOperationException("Another external RDP session is using different credentials for this host. Use a distinct host address for each tunnel.");
+
+                active.Users++;
+            }
+            else
+            {
+                var type = current?.Type ?? defaultCredentialType;
+                if (!matches)
+                    credentialStore.Write(type, targetName, userName, password);
+
+                entries.Add(targetName, new Entry(type, matches ? null : current, !matches));
+            }
+
+            return new RdpCredentialScope(credentialStore, entries, targetName, logger);
         }
-
-        var credentialType = originalCredential?.Type ?? defaultCredentialType;
-        credentialStore.Write(credentialType, targetName, userName, password);
-        logger.LogDebug("Stored temporary Windows credential for {TargetName}.", targetName);
-
-        return new RdpCredentialScope(targetName, credentialType, originalCredential, hasTemporaryCredential: true, logger)
-        {
-            _credentialStore = credentialStore
-        };
     }
-
-    private ICredentialStore _credentialStore = WindowsCredentialStore.Instance;
 
     public void Dispose()
     {
-        if (!_hasTemporaryCredential)
-            return;
-
-        try
+        lock (_entries)
         {
-            if (_originalCredential is not null)
-            {
-                _credentialStore.Write(_originalCredential);
-                _logger.LogDebug("Restored original Windows credential for {TargetName}.", _targetName);
+            if (_disposed)
                 return;
-            }
+            _disposed = true;
 
-            _credentialStore.Delete(_targetName, _credentialType);
-            _logger.LogDebug("Removed temporary Windows credential for {TargetName}.", _targetName);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to restore or remove the Windows credential for {TargetName}.", _targetName);
+            var entry = _entries[_targetName];
+            if (--entry.Users > 0)
+                return;
+
+            _entries.Remove(_targetName);
+            if (!entry.Temporary)
+                return;
+
+            try
+            {
+                if (entry.Original is not null)
+                    _store.Write(entry.Original);
+                else
+                    _store.Delete(_targetName, entry.Type);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to restore or remove the Windows credential for {TargetName}.", _targetName);
+            }
         }
     }
 }

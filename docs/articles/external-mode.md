@@ -6,6 +6,8 @@ Key behaviors:
 
 - The process is tracked with a Windows job object when `External.KillProcessOnHostExit` is enabled, so the external session is terminated if the host process is killed.
 - Temporary credentials are restored or removed after the external client exits.
+- MSTSC looks up server credentials under `TERMSRV/<host>` for all ports. The connection address still includes a non-default port. For concurrent SSH forwards with different accounts, bind each forward to its own loopback address and set `Server` to that address. Changing only the port cannot isolate credentials.
+- Sessions in the same process can share a matching credential until the last session exits. A conflicting credential for an active target causes launch to fail before the existing entry is changed.
 - Monitor selection can be written through `External.SelectedMonitors`. This is intentionally external-only because the embedded ActiveX host cannot reliably present arbitrary selected-monitor layouts.
 - `RemoteApp` settings are written as standard `.rdp` properties when `RemoteApp.Enabled` is true.
 - gateway settings and `Connection.UseRedirectionServerName` are written as standard `.rdp` properties for brokered RDS / AVD-style connections.

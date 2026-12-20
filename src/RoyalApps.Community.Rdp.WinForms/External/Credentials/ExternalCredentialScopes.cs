@@ -24,8 +24,16 @@ internal sealed class ExternalCredentialScopes : IDisposable
 
         credentialStore ??= WindowsCredentialStore.Instance;
         var credentialScopes = new ExternalCredentialScopes();
-        credentialScopes.AddServerScope(configuration, logger, credentialStore);
-        credentialScopes.AddGatewayScope(configuration, logger, credentialStore);
+        try
+        {
+            credentialScopes.AddServerScope(configuration, logger, credentialStore);
+            credentialScopes.AddGatewayScope(configuration, logger, credentialStore);
+        }
+        catch
+        {
+            credentialScopes.Dispose();
+            throw;
+        }
 
         return credentialScopes._scopes.Count == 0
             ? null

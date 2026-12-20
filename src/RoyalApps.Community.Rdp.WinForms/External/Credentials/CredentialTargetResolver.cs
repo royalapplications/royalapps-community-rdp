@@ -16,9 +16,8 @@ internal static class CredentialTargetResolver
         var server = configuration.Server?.Trim();
         ArgumentException.ThrowIfNullOrWhiteSpace(server, nameof(configuration.Server));
 
-        return configuration.Port is > 0 and not 3389
-            ? $"TERMSRV/{server}:{configuration.Port}"
-            : $"TERMSRV/{server}";
+        // MSTSC includes the port in the transport address but looks up saved credentials by host.
+        return $"TERMSRV/{server}";
     }
 
     public static string ResolveGateway(RdpClientConfiguration configuration)

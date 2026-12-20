@@ -18,7 +18,9 @@ internal sealed class ExternalRdpSession : IDisposable
     private ITemporaryRdpFileLease? _rdpFileLease;
     private IDisposable? _credentialScopes;
     private RdpConnectionContext? _connectionContext;
+    private readonly Lock _processLock = new();
     private IExternalProcess? _process;
+    private IExternalProcess? _disconnectingProcess;
     private CancellationTokenSource? _windowMonitorCancellationSource;
     private int? _processId;
     private nint _currentWindowHandle;
@@ -80,11 +82,10 @@ internal sealed class ExternalRdpSession : IDisposable
 
         _disconnectRequested = false;
         _connectionContext = connectionContext;
-        _credentialScopes = _dependencies.CreateCredentialScopes(configuration, _logger);
-        _rdpFileLease = _dependencies.CreateTemporaryRdpFileLease(connectionContext, _logger);
-
         try
         {
+            _credentialScopes = _dependencies.CreateCredentialScopes(configuration, _logger);
+            _rdpFileLease = _dependencies.CreateTemporaryRdpFileLease(connectionContext, _logger);
             var launcherPath = _dependencies.ResolveLauncherPath(configuration, _logger);
             var processStartInfo = new ProcessStartInfo
             {
@@ -100,16 +101,20 @@ internal sealed class ExternalRdpSession : IDisposable
                 }
             };
 
-            _process = _dependencies.StartProcess(processStartInfo);
-            _process.EnableRaisingEvents = true;
-            _process.Exited += ProcessOnExited;
-            _processId = _process.Id;
+            var process = _dependencies.StartProcess(processStartInfo);
+            _process = process;
+            _processId = process.Id;
 
             if (configuration.External.KillProcessOnHostExit)
-                _dependencies.TrackProcessLifetime(_process, _logger);
+                _dependencies.TrackProcessLifetime(process, _logger);
 
             StartWindowMonitor(_processId.Value);
-            Connected?.Invoke(this, EventArgs.Empty);
+            // A launcher can exit immediately. Subscribe before enabling notifications
+            // so that even an early exit releases the temporary credentials.
+            process.Exited += ProcessOnExited;
+            process.EnableRaisingEvents = true;
+            if (ReferenceEquals(_process, process))
+                Connected?.Invoke(this, EventArgs.Empty);
         }
         catch
         {
@@ -120,33 +125,49 @@ internal sealed class ExternalRdpSession : IDisposable
 
     public void Disconnect()
     {
-        var configuration = _connectionContext?.Configuration;
-        if (configuration is null)
-            return;
-
-        if (_process is not { HasExited: false })
+        IExternalProcess process;
+        RdpClientConfiguration configuration;
+        lock (_processLock)
         {
-            DisposeSessionResources();
-            return;
-        }
+            if (_process is null || _connectionContext is null || _disconnectingProcess is not null)
+                return;
 
-        _disconnectRequested = true;
+            process = _process;
+            configuration = _connectionContext.Configuration;
+            _disconnectingProcess = process;
+        }
 
         try
         {
-            if (!_process.CloseMainWindow())
+            if (process.HasExited)
             {
-                KillIfConfigured(configuration);
+                // The system can queue Exited before its handler runs.
+                ProcessOnExited(process, EventArgs.Empty);
                 return;
             }
 
-            if (!_process.WaitForExit(configuration.External.CloseTimeout))
-                KillIfConfigured(configuration);
+            _disconnectRequested = true;
+            try
+            {
+                if (process.CloseMainWindow() && process.WaitForExit(configuration.External.CloseTimeout))
+                    return;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to close the external RDP process gracefully.");
+            }
+
+            if (configuration.External.KillProcessOnDisconnect && !process.HasExited)
+                process.Kill(entireProcessTree: true);
         }
-        catch (Exception ex)
+        finally
         {
-            _logger.LogWarning(ex, "Failed to close the external RDP process gracefully.");
-            KillIfConfigured(configuration);
+            lock (_processLock)
+            {
+                _disconnectingProcess = null;
+                if (!ReferenceEquals(process, _process))
+                    process.Dispose();
+            }
         }
     }
 
@@ -157,31 +178,31 @@ internal sealed class ExternalRdpSession : IDisposable
 
         _disposed = true;
 
-        if (_process != null)
-            _process.Exited -= ProcessOnExited;
-
         DisposeSessionResources();
     }
 
     private void ProcessOnExited(object? sender, EventArgs eventArgs)
     {
+        // ExternalProcessAdapter forwards Process.Exited with the native Process as sender.
+        var process = _process;
+        if (process is null || sender is null ||
+            (!ReferenceEquals(process, sender) && !ReferenceEquals(process.UnderlyingProcess, sender)))
+            return;
+
+        var disconnectRequested = _disconnectRequested;
         var exitCode = 0;
-        int? processId = null;
+        var processId = _processId;
         try
         {
-            if (sender is IExternalProcess process)
-            {
-                process.Exited -= ProcessOnExited;
-                processId = process.Id;
-                exitCode = process.ExitCode;
-            }
+            exitCode = process.ExitCode;
         }
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "Reading the external RDP process state failed.");
         }
 
-        DisposeSessionResources();
+        if (!DisposeSessionResources(process))
+            return;
 
         Disconnected?.Invoke(
             this,
@@ -191,8 +212,8 @@ internal sealed class ExternalRdpSession : IDisposable
                 Description = exitCode == 0
                     ? "The external Remote Desktop client exited."
                     : $"The external Remote Desktop client exited with code {exitCode}.",
-                ShowError = exitCode != 0 && !_disconnectRequested,
-                UserInitiated = _disconnectRequested || exitCode == 0,
+                ShowError = exitCode != 0 && !disconnectRequested,
+                UserInitiated = disconnectRequested || exitCode == 0,
                 SessionMode = RdpSessionMode.External,
                 ExternalProcessId = processId
             });
@@ -203,7 +224,8 @@ internal sealed class ExternalRdpSession : IDisposable
         StopWindowMonitor();
 
         _windowMonitorCancellationSource = new CancellationTokenSource();
-        Task.Run(() => MonitorWindowAsync(processId, _windowMonitorCancellationSource.Token));
+        var token = _windowMonitorCancellationSource.Token;
+        Task.Run(() => MonitorWindowAsync(processId, token));
     }
 
     private async Task MonitorWindowAsync(int processId, CancellationToken cancellationToken)
@@ -216,7 +238,8 @@ internal sealed class ExternalRdpSession : IDisposable
                     ? trackedWindowHandle
                     : IntPtr.Zero;
 
-                UpdateTrackedWindow(windowHandle);
+                cancellationToken.ThrowIfCancellationRequested();
+                UpdateTrackedWindow(windowHandle, processId);
                 await Task.Delay(TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
@@ -240,23 +263,11 @@ internal sealed class ExternalRdpSession : IDisposable
 
     private void StopWindowMonitor()
     {
-        if (_windowMonitorCancellationSource is null)
-            return;
-
-        try
-        {
-            _windowMonitorCancellationSource.Cancel();
-        }
-        catch (ObjectDisposedException)
-        {
-            // ignored
-        }
-
-        _windowMonitorCancellationSource.Dispose();
-        _windowMonitorCancellationSource = null;
+        using var source = Interlocked.Exchange(ref _windowMonitorCancellationSource, null);
+        source?.Cancel();
     }
 
-    private void UpdateTrackedWindow(nint windowHandle, bool force = false)
+    private void UpdateTrackedWindow(nint windowHandle, int? processId, bool force = false)
     {
         if (!force && _currentWindowHandle == windowHandle)
             return;
@@ -266,7 +277,7 @@ internal sealed class ExternalRdpSession : IDisposable
             this,
             new ExternalWindowChangedEventArgs
             {
-                ExternalProcessId = _processId,
+                ExternalProcessId = processId,
                 WindowHandle = windowHandle
             });
     }
@@ -279,34 +290,46 @@ internal sealed class ExternalRdpSession : IDisposable
             : $"{fileArgument} {configuration.External.AdditionalArguments}";
     }
 
-    private void DisposeSessionResources()
+    private bool DisposeSessionResources(IExternalProcess? expectedProcess = null)
     {
-        StopWindowMonitor();
-        if (_currentWindowHandle != IntPtr.Zero || _processId.HasValue)
-            UpdateTrackedWindow(IntPtr.Zero, force: true);
+        int? processId;
+        lock (_processLock)
+        {
+            if (expectedProcess is not null && !ReferenceEquals(expectedProcess, _process))
+                return false;
 
-        _process?.Dispose();
-        _process = null;
-        _processId = null;
+            StopWindowMonitor();
+            if (_process is not null)
+            {
+                _process.Exited -= ProcessOnExited;
+                // The launcher can raise Exited while Kill(true) is still finding its MSTSC
+                // children. Disconnect owns the process until the entire operation returns.
+                if (!ReferenceEquals(_process, _disconnectingProcess))
+                    _process.Dispose();
+            }
+            processId = _processId;
+            _processId = null;
+            _process = null;
+            _connectionContext = null;
+            _rdpFileLease?.Dispose();
+            _rdpFileLease = null;
+            _credentialScopes?.Dispose();
+            _credentialScopes = null;
+        }
 
-        _rdpFileLease?.Dispose();
-        _rdpFileLease = null;
-
-        _credentialScopes?.Dispose();
-        _credentialScopes = null;
-
-        _connectionContext = null;
-    }
-
-    private void KillIfConfigured(RdpClientConfiguration configuration)
-    {
-        if (_process is not { HasExited: false })
-            return;
-
-        if (!configuration.External.KillProcessOnDisconnect)
-            return;
-
-        _process.Kill(entireProcessTree: true);
+        // Notify subscribers only after releasing the session's resources, outside the lock.
+        if (processId.HasValue || _currentWindowHandle != IntPtr.Zero)
+        {
+            try
+            {
+                UpdateTrackedWindow(IntPtr.Zero, processId, force: true);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Failed to notify the host that the external RDP window closed.");
+            }
+        }
+        return true;
     }
 
     private void ThrowIfDisposed()

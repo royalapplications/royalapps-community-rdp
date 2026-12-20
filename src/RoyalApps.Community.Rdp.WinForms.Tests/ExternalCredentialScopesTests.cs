@@ -4,13 +4,110 @@ using System.Linq;
 using System.Text;
 using Microsoft.Extensions.Logging.Abstractions;
 using RoyalApps.Community.Rdp.WinForms.Configuration;
+using RoyalApps.Community.Rdp.WinForms.Configuration.Internal;
 using RoyalApps.Community.Rdp.WinForms.External.Credentials;
+using RoyalApps.Community.Rdp.WinForms.External.Files;
 using Xunit;
 
 namespace RoyalApps.Community.Rdp.WinForms.Tests;
 
 public class ExternalCredentialScopesTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ConcurrentSshTunnels_KeepIndependentCredentialsInEitherCloseOrder(bool closeFirst)
+    {
+        var first = CreateBaseConfiguration();
+        first.Server = "127.1.200.1";
+        first.Port = 51201;
+        var second = CreateBaseConfiguration();
+        second.Server = "127.1.200.2";
+        second.Port = 51202;
+        second.Credentials.Username = "bob";
+        second.Credentials.Password = new SensitiveString("second-secret");
+        var store = new FakeCredentialStore();
+        const string firstKey = "TERMSRV/127.1.200.1";
+        const string secondKey = "TERMSRV/127.1.200.2";
+        store.StoredCredentials[firstKey] = CreateStoredCredential(CredentialType.Generic, firstKey, "saved", "prior");
+
+        using var a = ExternalCredentialScopes.Create(first, NullLogger.Instance, store);
+        using var b = ExternalCredentialScopes.Create(second, NullLogger.Instance, store);
+        Assert.NotNull(a);
+        Assert.NotNull(b);
+        Assert.Equal(2, store.StoredCredentials.Count);
+        Assert.True(store.StoredCredentials[firstKey].MatchesPassword("secret"));
+        Assert.True(store.StoredCredentials[secondKey].MatchesPassword("second-secret"));
+        foreach (var config in new[] { first, second })
+        {
+            var file = RdpFileBuilder.Build(RdpConnectionContextFactory.Create(config));
+            Assert.Contains($"full address:s:{config.Server}:{config.Port}\r\n", file);
+            Assert.Contains("prompt for credentials:i:0", file);
+            Assert.DoesNotContain("secret", file);
+        }
+
+        (closeFirst ? a : b).Dispose();
+        var remaining = store.StoredCredentials[closeFirst ? secondKey : firstKey];
+        Assert.Equal(closeFirst ? @"LAB\bob" : @"LAB\alice", remaining.UserName);
+        Assert.True(remaining.MatchesPassword(closeFirst ? "second-secret" : "secret"));
+        (closeFirst ? b : a).Dispose();
+        Assert.Single(store.StoredCredentials);
+        Assert.True(store.StoredCredentials[firstKey].MatchesPassword("prior"));
+    }
+
+    [Fact]
+    public void SameHostDifferentPorts_CannotOverwriteAnActiveAccount()
+    {
+        var configuration = CreateBaseConfiguration();
+        configuration.Server = "127.0.0.1";
+        configuration.Port = 50001;
+        var store = new FakeCredentialStore();
+        using var first = ExternalCredentialScopes.Create(configuration, NullLogger.Instance, store);
+        configuration.Port++;
+        configuration.Credentials.Password = new SensitiveString("other-secret");
+
+        Assert.Throws<InvalidOperationException>(() => ExternalCredentialScopes.Create(configuration, NullLogger.Instance, store));
+        Assert.Single(store.Operations);
+        Assert.True(store.StoredCredentials["TERMSRV/127.0.0.1"].MatchesPassword("secret"));
+    }
+
+    [Fact]
+    public void SameAccount_IsCleanedUpOnlyAfterTheLastSessionExits()
+    {
+        var configuration = CreateBaseConfiguration();
+        var store = new FakeCredentialStore();
+        using var first = ExternalCredentialScopes.Create(configuration, NullLogger.Instance, store);
+        configuration.Server = "RDP.EXAMPLE.TEST";
+        configuration.Port = 3390;
+        using var second = ExternalCredentialScopes.Create(configuration, NullLogger.Instance, store);
+        Assert.NotNull(first);
+        Assert.NotNull(second);
+
+        first.Dispose();
+        Assert.Single(store.Operations);
+        Assert.True(store.StoredCredentials["TERMSRV/rdp.example.test"].MatchesPassword("secret"));
+        second.Dispose();
+        Assert.Empty(store.StoredCredentials);
+        Assert.Equal(2, store.Operations.Count);
+    }
+
+    [Fact]
+    public void Create_ReleasesServerCredentialWhenGatewayStagingFails()
+    {
+        var configuration = CreateBaseConfiguration();
+        configuration.Gateway.GatewayHostname = "gateway.example.test";
+        configuration.Gateway.GatewayUsername = "alice";
+        configuration.Gateway.GatewayPassword = new SensitiveString("gateway-secret");
+        var store = new FakeCredentialStore();
+        using var first = ExternalCredentialScopes.Create(configuration, NullLogger.Instance, store);
+        configuration.Server = "second.example.test";
+        configuration.Gateway.GatewayUsername = "bob";
+
+        Assert.Throws<InvalidOperationException>(() => ExternalCredentialScopes.Create(configuration, NullLogger.Instance, store));
+        Assert.DoesNotContain("TERMSRV/second.example.test", store.StoredCredentials.Keys);
+        Assert.Equal("alice", store.StoredCredentials["gateway.example.test"].UserName);
+    }
+
     [Fact]
     public void Create_StagesServerCredentialOnly_WhenGatewayIsNotConfigured()
     {

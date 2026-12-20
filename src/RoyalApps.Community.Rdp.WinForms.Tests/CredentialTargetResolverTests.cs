@@ -21,7 +21,7 @@ public class CredentialTargetResolverTests
     }
 
     [Fact]
-    public void Resolve_IncludesPort_WhenNonDefaultPortIsUsed()
+    public void Resolve_UsesHostOnly_WhenNonDefaultPortIsUsed()
     {
         var configuration = new RdpClientConfiguration
         {
@@ -31,7 +31,20 @@ public class CredentialTargetResolverTests
 
         var target = CredentialTargetResolver.Resolve(configuration);
 
-        Assert.Equal("TERMSRV/rdp.example.test:3390", target);
+        Assert.Equal("TERMSRV/rdp.example.test", target);
+    }
+
+    [Fact]
+    public void Resolve_PreservesExplicitTarget()
+    {
+        var configuration = new RdpClientConfiguration
+        {
+            Server = "127.0.0.1",
+            Port = 51320,
+            External = { CredentialTarget = "  TERMSRV/custom.example.test:3390  " }
+        };
+
+        Assert.Equal("TERMSRV/custom.example.test:3390", CredentialTargetResolver.Resolve(configuration));
     }
 
     [Fact]

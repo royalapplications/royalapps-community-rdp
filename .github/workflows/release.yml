@@ -1,0 +1,36 @@
+name: GitHub Release
+run-name: GitHub Release for ${{ github.event.workflow_run.head_branch }}
+
+on:
+  workflow_run:
+    workflows: [ RDP Package ]
+    branches: [ main, v1 ]
+    types: [ completed ]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.path == '.github/workflows/publish.yml'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # Run the release script from the default branch. Only read data from the package commit.
+      - name: Check out release tooling and tag history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Create the release for the published NuGet version
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          PACKAGE_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: ./scripts/Publish-GitHubRelease.ps1 -Branch $env:PACKAGE_BRANCH -SourceCommit $env:PACKAGE_SHA -Publish

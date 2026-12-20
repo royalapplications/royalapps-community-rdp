@@ -1,7 +1,7 @@
 # NuGet trusted publishing
 
 The RDP Package workflow builds and tests both target frameworks, then publishes
-the resulting package on pushes to main. Pull requests only build, test,
+the resulting package on pushes to `main` or `v1`. Pull requests only build, test,
 and upload an artifact.
 
 ## NuGet.org policy
@@ -47,6 +47,22 @@ environment field empty.
    uses it.
 
 The policy identifies this repository and workflow, not a particular branch.
-The workflow condition limits automatic publishing to pushes to main.
+Each branch's copy of `publish.yml` controls when it publishes.
 
 See the [official NuGet trusted publishing documentation](https://learn.microsoft.com/en-us/nuget/nuget-org/trusted-publishing).
+
+## GitHub releases
+
+Bump `<Version>` in `RoyalApps.Community.Rdp.WinForms.csproj` and push to
+`main` or `v1`. After **RDP Package** succeeds, **GitHub Release** runs from
+`main` for both branches. It uses the built-in GitHub token with
+`contents: write`. No additional secret is required.
+
+The workflow waits for NuGet.org to index the package, then tags the source
+commit recorded in its manifest as `vX.Y.Z`. GitHub generates release notes
+from the previous version tag on the same branch. Packages stay on NuGet.org.
+Only stable releases from `main` can become **Latest**.
+
+If indexing takes longer than the retry window, rerun **GitHub Release**
+from the Actions tab. Existing releases are left unchanged. If a tag points
+to a different commit, the workflow stops and reports the mismatch.

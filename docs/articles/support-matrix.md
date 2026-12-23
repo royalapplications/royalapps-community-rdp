@@ -22,6 +22,7 @@ See the [IronRDP ActiveX documentation](https://github.com/Devolutions/IronRDP/b
 | `Program` alternate shell | Yes | Yes | Desktop-session only. Cannot be combined with `RemoteApp`. |
 | `RemoteApp` | No | Yes | Embedded mode rejects it during validation. |
 | `Display.UseMultimon` | Yes | Yes | Embedded uses the ActiveX client property; external writes `use multimon`. |
+| `Input.IgnoreServerGeneratedMouseMoves` | Yes | No | Set before connecting to ignore server pointer position updates for the entire session. Applies to Microsoft and IronRDP ActiveX controls that support this setting. |
 | `External.SelectedMonitors` | No | Yes | External-only monitor targeting via `selectedmonitors`. |
 | `Connection.EnableRdsAadAuth` | Yes | Yes | Embedded requires the host executable's Windows 10/11 `supportedOS` manifest; external writes `enablerdsaadauth` and uses the `mstsc.exe` manifest. |
 | `Gateway.GatewayAccessToken` | Yes | Yes | Uses RD Gateway PAA. Embedded requires ActiveX client version 9 or later and a DPAPI-protected cookie; external writes `gatewayaccesstoken` to the temporary `.rdp` file. |

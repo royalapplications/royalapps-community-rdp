@@ -175,6 +175,8 @@ internal static class RdpClientExtensions
         rdpClient.AllowBackgroundInput = configuration.Input.AllowBackgroundInput || configuration.Connection.KeepAlive;
         rdpClient.DisableClickDetection = configuration.Input.DisableClickDetection;
         rdpClient.GrabFocusOnConnect = configuration.Input.GrabFocusOnConnect;
+        if (configuration.Input.IgnoreServerGeneratedMouseMoves)
+            rdpClient.SetProperty(RdpProperties.IgnoreServerGeneratedMouseMoves, true);
         if (useIronRdp)
         {
             // IronRDP negotiates a user-controlled relative pointer mode through extended settings.

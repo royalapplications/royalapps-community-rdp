@@ -13,6 +13,7 @@ internal static class RdpProperties
     public const string EnableLocationRedirection = "EnableLocationRedirection";
     public const string EnableMouseJiggler = "EnableMouseJiggler";
     public const string EnableRdsAadAuth = "EnableRdsAadAuth";
+    public const string IgnoreServerGeneratedMouseMoves = "IgnoreServerGeneratedMouseMoves";
     public const string KeyboardHookToggleShortcutEnabled = "KeyboardHookToggleShortcutEnabled";
     public const string KeyboardHookToggleShortcutKey = "KeyboardHookToggleShortcutKey";
     public const string KdcProxyUrl = "KDCProxyURL";

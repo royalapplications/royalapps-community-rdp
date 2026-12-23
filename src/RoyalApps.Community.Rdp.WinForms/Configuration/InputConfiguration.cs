@@ -30,6 +30,13 @@ public class InputConfiguration : ExpandableObjectConverter
     public bool GrabFocusOnConnect { get; set; }
 
     /// <summary>
+    /// When enabled, the ActiveX client ignores server requests to reposition the local mouse pointer.
+    /// Set this before connecting. It applies for the entire session, even while the client has focus.
+    /// </summary>
+    /// <seealso href="https://learn.microsoft.com/en-us/windows/win32/termserv/imsrdpextendedsettings-property"/>
+    public bool IgnoreServerGeneratedMouseMoves { get; set; }
+
+    /// <summary>
     /// Specifies whether the mouse should use relative mode. Contains VARIANT_TRUE if the mouse is in relative mode or VARIANT_FALSE if the mouse is in absolute mode.
     /// The mouse mode indicates how the ActiveX control calculates the mouse coordinates that it sends to the Remote Desktop Session Host (RD Session Host) server. When the mouse is in relative mode, the ActiveX control calculates mouse coordinates relative to the mouse's last position. When the mouse is in absolute mode, the ActiveX control calculates mouse coordinates relative to the desktop of the RD Session Host server.
     /// </summary>

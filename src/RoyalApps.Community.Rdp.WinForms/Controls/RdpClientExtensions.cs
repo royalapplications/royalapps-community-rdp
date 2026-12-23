@@ -133,6 +133,8 @@ internal static class RdpClientExtensions
         // in order to make keep-alive work, AllowBackgroundInput must be set
         rdpClient.AllowBackgroundInput = configuration.Input.AllowBackgroundInput || configuration.Connection.KeepAlive;
         rdpClient.GrabFocusOnConnect = configuration.Input.GrabFocusOnConnect;
+        if (configuration.Input.IgnoreServerGeneratedMouseMoves)
+            rdpClient.SetProperty(RdpProperties.IgnoreServerGeneratedMouseMoves, true);
         rdpClient.RelativeMouseMode = configuration.Input.RelativeMouseMode;
         rdpClient.AcceleratorPassthrough = configuration.Input.AcceleratorPassthrough;
         rdpClient.EnableWindowsKey = configuration.Input.EnableWindowsKey;
@@ -281,10 +283,11 @@ internal static class RdpClientExtensions
         {
             exception = ex;
 #if DEBUG
-            throw;
-#else
-            return false;
+            // Older controls can reject this optional input setting during connection setup.
+            if (propertyName != RdpProperties.IgnoreServerGeneratedMouseMoves)
+                throw;
 #endif
+            return false;
         }
         return true;
     }
